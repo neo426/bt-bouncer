@@ -26,9 +26,13 @@
     settingsOpenBtn: document.getElementById("settings-open-btn"),
     logoutBtn: document.getElementById("logout-btn"),
     navBouncerBtn: document.getElementById("nav-bouncer-btn"),
+    navStudioBtn: document.getElementById("nav-studio-btn"),
     navEqBtn: document.getElementById("nav-eq-btn"),
+    navAnalyzerBtn: document.getElementById("nav-analyzer-btn"),
     bouncerView: document.getElementById("bouncer-view"),
+    studioView: document.getElementById("studio-view"),
     eqView: document.getElementById("eq-view"),
+    analyzerView: document.getElementById("analyzer-view"),
 
     activeStreamSummary: document.getElementById("active-stream-summary"),
     guestCountIndicator: document.getElementById("guest-count-indicator"),
@@ -239,9 +243,12 @@
     // Audio sinks & volume
     renderAudio(audio, settings);
 
-    // DSP Equalizer
+    // DSP Equalizer & iFi Studio
     if (eqController && data.eq) {
       eqController.render(data.eq);
+    }
+    if (studioController) {
+      studioController.render(data.ifi, data.eq, data.analyzer);
     }
 
     // LAN info & Activity feed
@@ -677,19 +684,38 @@
         })
       : null;
 
+  const studioController =
+    typeof window.createStudioController === "function"
+      ? window.createStudioController({
+          api,
+          showToast,
+          onStateUpdate: render,
+        })
+      : null;
+
   function setActiveTab(tab) {
-    const isEq = tab === "eq";
-    els.navBouncerBtn.classList.toggle("active", !isEq);
-    els.navEqBtn.classList.toggle("active", isEq);
-    els.bouncerView.hidden = isEq;
-    els.eqView.hidden = !isEq;
-    if (isEq && eqController) {
+    const tabs = {
+      bouncer: [els.navBouncerBtn, els.bouncerView],
+      studio: [els.navStudioBtn, els.studioView],
+      eq: [els.navEqBtn, els.eqView],
+      analyzer: [els.navAnalyzerBtn, els.analyzerView],
+    };
+    Object.entries(tabs).forEach(([key, [btn, view]]) => {
+      const active = key === tab;
+      if (btn) btn.classList.toggle("active", active);
+      if (view) view.hidden = !active;
+    });
+    if (tab === "eq" && eqController) {
       requestAnimationFrame(() => eqController.drawGraph());
+    } else if (tab === "analyzer" && studioController) {
+      requestAnimationFrame(() => studioController.redraw());
     }
   }
 
   els.navBouncerBtn.addEventListener("click", () => setActiveTab("bouncer"));
+  els.navStudioBtn.addEventListener("click", () => setActiveTab("studio"));
   els.navEqBtn.addEventListener("click", () => setActiveTab("eq"));
+  els.navAnalyzerBtn.addEventListener("click", () => setActiveTab("analyzer"));
 
   init();
 })();

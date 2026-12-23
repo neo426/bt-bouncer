@@ -7,8 +7,9 @@
   <meta name="theme-color" content="#111215" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="manifest" href="/manifest.json" />
-  <title>BT Bouncer — Hi-Fi Control Console</title>
+  <title>iFi GO blu Studio — DSP EQ, Master Analyzer &amp; BT Bouncer</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -20,8 +21,8 @@
           <span class="dial-notch"></span>
         </div>
         <div>
-          <h1 id="auth-hub-title">BT Bouncer</h1>
-          <p class="auth-subtitle">Host-only audio takeover console</p>
+          <h1 id="auth-hub-title">iFi GO blu Studio</h1>
+          <p class="auth-subtitle">DSP EQ · Fake FLAC Analyzer · BT Bouncer</p>
         </div>
       </div>
 
@@ -39,7 +40,7 @@
         <p id="auth-error" class="error-text" role="alert" hidden></p>
         <p id="demo-pin-hint" class="hint-text" hidden>Demo simulation active — default PIN is <code>1234</code></p>
         <button id="pin-submit-btn" type="submit" class="btn btn-primary btn-block">
-          Unlock Console
+          Unlock Studio
         </button>
       </form>
     </div>
@@ -84,13 +85,19 @@
       </div>
     </header>
 
-    <nav class="mode-nav" aria-label="Console Sections">
+    <nav class="mode-nav four-tabs" aria-label="Console Sections">
       <button id="nav-bouncer-btn" type="button" class="nav-tab active" data-tab="bouncer">
-        Bouncer &amp; DAC
+        BT Bouncer
+      </button>
+      <button id="nav-studio-btn" type="button" class="nav-tab" data-tab="studio">
+        iFi GO blu &amp; FX
       </button>
       <button id="nav-eq-btn" type="button" class="nav-tab" data-tab="eq">
         <span id="nav-eq-dot" class="led led-ok" aria-hidden="true"></span>
-        Parametric &amp; Easy EQ
+        EQ (Easy &amp; PEQ)
+      </button>
+      <button id="nav-analyzer-btn" type="button" class="nav-tab" data-tab="analyzer">
+        Master Analyzer
       </button>
     </nav>
 
@@ -313,6 +320,226 @@
         </details>
       </div>
     </section>
+
+    <!-- iFi GO blu Hardware & Sound Enhancements View -->
+    <section id="studio-view" class="eq-shell" aria-label="iFi GO blu Companion and Sound Enhancements" hidden>
+      <div class="panel">
+        <div class="panel-header">
+          <div class="ifi-title-row">
+            <span id="ifi-hw-led" class="led led-ok" aria-hidden="true"></span>
+            <div>
+              <h2 id="ifi-hw-name">iFi GO blu</h2>
+              <p id="ifi-hw-chain" class="muted-text">Detecting USB-C DAC &amp; Bluetooth link…</p>
+            </div>
+          </div>
+          <span id="ifi-hw-badge" class="status-readout">USB-C DAC</span>
+        </div>
+
+        <div class="metrics-grid three-col">
+          <div class="metric-box">
+            <span class="metric-label">Sample Rate</span>
+            <span id="ifi-hw-rate" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Bit Depth</span>
+            <span id="ifi-hw-bit" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Active Link / Codec</span>
+            <span id="ifi-hw-codec" class="metric-val">—</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Sound Enhancements DSP Rack</h2>
+            <p class="muted-text">Real-time stereo PipeWire DSP running ahead of your iFi GO blu (works with every source)</p>
+          </div>
+          <button id="enh-reset-btn" type="button" class="btn btn-subtle btn-xs">Reset All</button>
+        </div>
+
+        <div class="enh-grid">
+          <div class="enh-card">
+            <div class="enh-head">
+              <div>
+                <div class="enh-title">Digital XBass+</div>
+                <div class="muted-text">Analog-modeled 62 Hz sub-bass shelf + 150 Hz mud cleanup</div>
+              </div>
+              <label class="switch-wrap">
+                <input id="enh-xbass-toggle" type="checkbox" class="switch-input" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="enh-slider-row">
+              <input id="enh-xbass-slider" type="range" min="0" max="8" step="0.5" value="3.5" class="volume-slider" />
+              <span id="enh-xbass-val" class="mono-small copper-text">+3.5 dB</span>
+            </div>
+          </div>
+
+          <div class="enh-card">
+            <div class="enh-head">
+              <div>
+                <div class="enh-title">XSpace Width / Crossfeed</div>
+                <div class="muted-text">Expand holographic stage (&gt;100%) or blend headphone crossfeed (&lt;100%)</div>
+              </div>
+              <label class="switch-wrap">
+                <input id="enh-xspace-toggle" type="checkbox" class="switch-input" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="enh-slider-row">
+              <input id="enh-xspace-slider" type="range" min="0.65" max="1.50" step="0.05" value="1.25" class="volume-slider" />
+              <span id="enh-xspace-val" class="mono-small copper-text">125% (Wide)</span>
+            </div>
+          </div>
+
+          <div class="enh-card">
+            <div class="enh-head">
+              <div>
+                <div class="enh-title">Loudness Contour</div>
+                <div class="muted-text">Fletcher-Munson bass &amp; treble compensation for low-volume listening</div>
+              </div>
+              <label class="switch-wrap">
+                <input id="enh-loud-toggle" type="checkbox" class="switch-input" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="enh-slider-row">
+              <input id="enh-loud-slider" type="range" min="0" max="100" step="5" value="40" class="volume-slider" />
+              <span id="enh-loud-val" class="mono-small copper-text">40%</span>
+            </div>
+          </div>
+
+          <div class="enh-card">
+            <div class="enh-head">
+              <div>
+                <div class="enh-title">Subsonic Rumble Filter</div>
+                <div class="muted-text">High-pass filter protecting KRK 10s &amp; PreSonus Eris from sub-26 Hz excursion</div>
+              </div>
+              <label class="switch-wrap">
+                <input id="enh-subsonic-toggle" type="checkbox" class="switch-input" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="enh-slider-row">
+              <input id="enh-subsonic-slider" type="range" min="18" max="55" step="1" value="26" class="volume-slider" />
+              <span id="enh-subsonic-val" class="mono-small copper-text">26 Hz</span>
+            </div>
+          </div>
+
+          <div class="enh-card full-span">
+            <div class="enh-head">
+              <div>
+                <div class="enh-title">L / R Channel Balance</div>
+                <div class="muted-text">Fine-tune stereo center image for asymmetrical rooms</div>
+              </div>
+              <button id="enh-balance-center" type="button" class="btn btn-subtle btn-xs">Center</button>
+            </div>
+            <div class="enh-slider-row">
+              <span class="mono-small">L</span>
+              <input id="enh-balance-slider" type="range" min="-100" max="100" step="2" value="0" class="volume-slider" />
+              <span class="mono-small">R</span>
+              <span id="enh-balance-val" class="mono-small copper-text">Center</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <details class="panel apo-details">
+        <summary>iFi GO blu Physical Button &amp; LED Color Reference</summary>
+        <div class="guide-grid">
+          <div>
+            <h3 class="group-label">Hardware Controls</h3>
+            <div id="ifi-button-guide" class="guide-list"></div>
+          </div>
+          <div>
+            <h3 class="group-label">Codec &amp; Mode LEDs</h3>
+            <div id="ifi-led-guide" class="guide-list"></div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Master Quality & Fake FLAC Analyzer View -->
+    <section id="analyzer-view" class="eq-shell" aria-label="Master Quality and Fake FLAC Analyzer" hidden>
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Master Quality &amp; Fake FLAC Analyzer</h2>
+            <p id="analyzer-ffmpeg-hint" class="muted-text">Inspect spectrograms, frequency cutoffs, 24-bit zero-padding, and dynamic range.</p>
+          </div>
+        </div>
+
+        <div id="analyzer-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload audio file for Fake FLAC analysis">
+          <input id="analyzer-file-input" type="file" accept=".flac,.wav,.aiff,.aif,.alac,.m4a,.mp3,.ogg,.opus,.wv,audio/*" hidden />
+          <div class="dropzone-title">Drop a FLAC, WAV, AIFF, ALAC, or MP3 file here — or tap to choose</div>
+          <div class="muted-text">Detects 128k/192k/320k MP3 transcodes wrapped as FLAC &amp; upsampled CDs passed off as 24/96 Hi-Res</div>
+        </div>
+
+        <div class="analyzer-tools-row">
+          <div class="folder-scan-bar">
+            <input id="analyzer-folder-input" type="text" placeholder="/home/neo/Music" aria-label="Linux PC music folder path" />
+            <button id="analyzer-scan-btn" type="button" class="btn btn-secondary">Scan Folder on Linux PC</button>
+          </div>
+          <div class="demo-sample-bar">
+            <select id="analyzer-demo-select" class="select-input" aria-label="Calibration test signal">
+              <option value="fake_320k">Test: Fake FLAC (320k MP3 @ 20 kHz)</option>
+              <option value="fake_128k">Test: Fake FLAC (128k MP3 @ 16 kHz)</option>
+              <option value="upsampled_hires">Test: Fake Hi-Res (44.1k Upsampled to 96k + Padded 24b)</option>
+              <option value="genuine_cd">Test: Genuine 16-bit / 44.1 kHz Lossless</option>
+              <option value="genuine_hires">Test: Genuine 24-bit / 96 kHz Hi-Res Master</option>
+            </select>
+            <button id="analyzer-demo-btn" type="button" class="btn btn-subtle">Run Test</button>
+          </div>
+        </div>
+
+        <div id="analyzer-busy" class="hint-text" hidden>Analyzing audio spectrum…</div>
+      </div>
+
+      <div id="analyzer-result" class="panel" hidden>
+        <div id="analyzer-verdict-banner" class="verdict-banner">
+          <div class="verdict-top">
+            <span id="analyzer-verdict-badge" class="verdict-badge">GENUINE LOSSLESS</span>
+            <span id="analyzer-verdict-file" class="mono-small"></span>
+          </div>
+          <p id="analyzer-verdict-text" class="verdict-text"></p>
+        </div>
+
+        <div id="analyzer-metrics-grid" class="metrics-grid"></div>
+
+        <div class="eq-canvas-wrap">
+          <canvas id="analyzer-spectro-canvas" class="spectro-canvas" aria-label="Audio frequency spectrogram"></canvas>
+        </div>
+
+        <h3 class="group-label">Frequency Band Energy Breakdown</h3>
+        <div id="analyzer-bands-list" class="band-meters"></div>
+      </div>
+
+      <div id="analyzer-scan-section" class="panel" hidden>
+        <div class="panel-header">
+          <div>
+            <h2>Library Audit Results</h2>
+            <p id="analyzer-scan-summary" class="muted-text"></p>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="scan-table">
+            <thead>
+              <tr>
+                <th>Track</th>
+                <th>Verdict</th>
+                <th>Format</th>
+                <th>Cutoff</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="analyzer-scan-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- Settings Modal -->
@@ -372,6 +599,7 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/eq.js"></script>
+  <script src="/analyzer.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

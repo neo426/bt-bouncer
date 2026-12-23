@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import secrets
+import shutil
 import socket
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -14,12 +16,14 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
+from .analyzer import analyze_audio_file, generate_demo_analysis, scan_library_folder
 from .audio import BaseAudioController, create_audio_controller
 from .bluetooth import BaseBluetoothController, DemoBluetoothController, create_bluetooth_controller
 from .config import ConfigStore
 from .eq import EQ_SINK_NODE_NAME, EqualizerEngine
+from .ifi import get_ifi_status
 
 SESSION_COOKIE = "bt_bouncer_session"
 SESSION_TTL_SEC = 60 * 60 * 24 * 7  # 7 days
@@ -166,6 +170,11 @@ class BouncerApp:
             "devices": [d.to_dict() for d in self.bt.list_devices()],
             "audio": self.audio.status(),
             "eq": self.eq.get_state(),
+            "ifi": get_ifi_status(self.bt, demo=self.demo),
+            "analyzer": {
+                "ffmpeg_available": bool(shutil.which("ffmpeg")),
+                "default_folder": str(Path.home() / "Music"),
+            },
             "settings": self.config.public_settings(),
             "events": self.bt.get_events(),
             "lan_ip": get_lan_ip(),
@@ -274,6 +283,43 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             path = parsed.path
             client_ip = self.client_address[0] if self.client_address else "unknown"
+
+            # Binary upload endpoint for Master Quality / Fake FLAC Analyzer (up to 120 MiB)
+            if path == "/api/analyzer/upload":
+                if not self._is_authenticated():
+                    self._send_json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length <= 0 or length > 120 * 1024 * 1024:
+                    self._send_json({"error": "Upload must be between 1 byte and 120 MiB."}, HTTPStatus.BAD_REQUEST)
+                    return
+                raw_name = unquote(self.headers.get("X-Filename", "uploaded.flac")).strip()
+                safe_name = Path(raw_name).name or "uploaded.flac"
+                suffix = Path(safe_name).suffix.lower() or ".flac"
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(prefix="bouncer-analyze-", suffix=suffix, delete=False) as tf:
+                        tmp_path = Path(tf.name)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                            if not chunk:
+                                break
+                            tf.write(chunk)
+                            remaining -= len(chunk)
+                    result = analyze_audio_file(tmp_path, display_name=safe_name)
+                    app.bt.log_event(
+                        "analyzer",
+                        f"Analyzed {safe_name}: {result['badge']} (cutoff {result['metrics']['cutoff_hz'] / 1000:.1f} kHz).",
+                        level="warn" if "FAKE" in result["verdict"] or result["verdict"] == "UPSAMPLED_CD" else "success",
+                    )
+                    self._send_json({"ok": True, "analysis": result})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                finally:
+                    if tmp_path and tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                return
 
             try:
                 body = self._read_json()
@@ -479,6 +525,49 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                     return
                 app.bt.log_event("eq", "Imported AutoEQ / Equalizer APO parametric profile.", level="success")
                 self._send_json({"ok": True, "eq": eq_state, "state": app.full_state()})
+                return
+
+            if path == "/api/analyzer/file":
+                fpath = str(body.get("path", "")).strip()
+                if not fpath:
+                    self._send_json({"error": "File path is required."}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    result = analyze_audio_file(fpath)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.bt.log_event(
+                    "analyzer",
+                    f"Analyzed {result['filename']}: {result['badge']} ({result['metrics']['cutoff_hz'] / 1000:.1f} kHz).",
+                )
+                self._send_json({"ok": True, "analysis": result})
+                return
+
+            if path == "/api/analyzer/scan":
+                folder = str(body.get("folder", "")).strip()
+                limit = int(body.get("limit", 40))
+                if not folder:
+                    self._send_json({"error": "Folder path is required."}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    scan_res = scan_library_folder(folder, limit=limit)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.bt.log_event(
+                    "analyzer",
+                    f"Scanned {scan_res['total_scanned']} track(s) in {scan_res['folder']} — "
+                    f"{scan_res['counts']['fake']} fake/upsampled found.",
+                    level="warn" if scan_res["counts"]["fake"] > 0 else "success",
+                )
+                self._send_json({"ok": True, "scan": scan_res})
+                return
+
+            if path == "/api/analyzer/demo":
+                sample_kind = str(body.get("sample", "fake_320k")).strip()
+                result = generate_demo_analysis(sample_kind)
+                self._send_json({"ok": True, "analysis": result})
                 return
 
             if path == "/api/demo/simulate-guest" and isinstance(app.bt, DemoBluetoothController):

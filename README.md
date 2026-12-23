@@ -21,10 +21,18 @@ HiBy R4 (USB/BT) ───┘                         ▲
 - **Zero external Python dependencies** — uses only Python 3 standard library + native Linux `bluetoothctl`, `pactl` (PipeWire/PulseAudio), and optional `playerctl`.
 - **Host PIN Lock** — guests on your home Wi-Fi cannot unlock the console or bump you off.
 - **Automatic DAC & VIP Protection** — your **iFi GO blu** (even if connected over Bluetooth) and any **VIP** devices (your phone, **HiBy R4**, HP laptop) are never disconnected by **Bump All Guests** or **Host Lock**.
-- **Built-In PipeWire DSP Equalizer (Easy + Parametric PEQ)** — since the original iFi GO blu has no companion EQ app, BT Bouncer runs a real-time, zero-dependency PipeWire `filter-chain` biquad DSP right before your DAC:
+- **Built-In Stereo PipeWire DSP & Sound Enhancements (iFi GO blu Studio)** — since the original iFi GO blu has no companion app, this runs a real-time, zero-dependency stereo PipeWire `filter-chain` DSP right ahead of your DAC:
+  - **Sound Enhancements DSP Rack:** Digital **XBass+** (62 Hz shelf + 150 Hz cleanup), **XSpace Stereo Width / Headphone Crossfeed**, **Loudness Contour** (Fletcher-Munson), **Subsonic Rumble Filter** (protects KRK 10s + PreSonus Eris), and **L/R Balance**
+  - **Live iFi GO blu Hardware Monitor:** Reads ALSA USB-C DAC sample rate/bit depth (`/proc/asound`) or BlueZ codec/battery + physical button & LED color reference
   - **Easy 10-Band Graphic EQ** (`31 Hz`–`16 kHz`) with quick `+Bass`, `-Sub`, and `+Air` tone nudges
   - **Full 10-Band Parametric EQ (PEQ)** with draggable frequency-response curve, `PK`/`LSC`/`HSC`/`HP`/`LP`/`NO` filters, Frequency/Gain/Q controls, **Auto-Preamp** anti-clipping headroom, custom presets, and **AutoEQ / Equalizer APO** import & export
   - **Instant A/B Bypass** (`EQ ON` / `BYPASSED`) plus curated presets (`iFi XBass+`, `KRK + Eris Room Tidy`, `Late Night`, `Vocal & Acoustic`, `Party Energy`)
+- **Master Quality & Fake FLAC Analyzer:**
+  - Drag-and-drop **FLAC, WAV, AIFF, ALAC, MP3, M4A, or OGG** files—or batch-scan your `~/Music` folder on Linux (`install ffmpeg` for FLAC/MP3/ALAC decoding; WAV works natively)
+  - Renders a **Spek-style FFT Spectrogram** + frequency band energy meters from 20 Hz to >22.5 kHz
+  - Catches **fake FLACs** (128k MP3 @ ~16 kHz, 192k @ ~18.5 kHz, 320k @ ~20 kHz brickwall shelves), **fake Hi-Res** (44.1 kHz CD upsampled to 96 kHz), **zero-padded 16-bit-in-24-bit** containers, plus Dynamic Range & clipping stats
+- **Standalone Linux Desktop App:**
+  - Launch in a frameless native window with `./launch-app.sh` or add **iFi GO blu Studio** to your Linux app menu via `./scripts/install-desktop-app.sh`
 - **One-Tap `TAKE OVER SPEAKERS`**:
   1. Closes the guest pairing window
   2. Disconnects (and optionally blocks) all connected guest devices

@@ -10,6 +10,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import math
+import struct
+import wave
+
+from bouncer.analyzer import analyze_audio_file, generate_demo_analysis, scan_library_folder
 from bouncer.bluetooth import DemoBluetoothController, classify_device_role
 from bouncer.config import ConfigStore
 from bouncer.eq import (
@@ -18,8 +23,86 @@ from bouncer.eq import (
     export_apo_text,
     generate_pipewire_filter_conf,
     parse_apo_text,
+    stereo_matrix_gains,
 )
+from bouncer.ifi import _parse_alsa_stream0
 from bouncer.server import create_server
+
+
+class TestMasterAnalyzerAndIfi(unittest.TestCase):
+    def test_fake_flac_and_genuine_hires_classification(self) -> None:
+        hires = generate_demo_analysis("genuine_hires")
+        self.assertEqual(hires["verdict"], "GENUINE_HIRES")
+        self.assertGreater(hires["metrics"]["cutoff_hz"], 26000)
+        self.assertFalse(hires["metadata"]["padded_24bit"])
+
+        cd = generate_demo_analysis("genuine_cd")
+        self.assertEqual(cd["verdict"], "GENUINE_LOSSLESS")
+        self.assertGreater(cd["metrics"]["cutoff_hz"], 20800)
+
+        fake320 = generate_demo_analysis("fake_320k")
+        self.assertEqual(fake320["verdict"], "FAKE_FLAC_320K")
+        self.assertLess(fake320["metrics"]["cutoff_hz"], 20700)
+
+        fake128 = generate_demo_analysis("fake_128k")
+        self.assertEqual(fake128["verdict"], "FAKE_FLAC_128K")
+        self.assertLess(fake128["metrics"]["cutoff_hz"], 16800)
+
+        upsampled = generate_demo_analysis("upsampled_hires")
+        self.assertEqual(upsampled["verdict"], "UPSAMPLED_CD")
+        self.assertTrue(upsampled["metadata"]["padded_24bit"])
+
+    def test_real_wav_analysis_and_folder_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "fake_128k_test.wav"
+            sr = 44100
+            n_frames = 4096 * 4
+            # Broadband tones stopping strictly at 15.6 kHz (classic 128k MP3 brickwall)
+            freqs = [200.0 + i * 500.0 for i in range(31)]  # 200 Hz .. 15200 Hz
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = bytearray()
+                for n in range(n_frames):
+                    val = sum(math.sin(2.0 * math.pi * f * n / sr) for f in freqs) / len(freqs)
+                    frames.extend(struct.pack("<h", int(max(-1.0, min(1.0, val * 0.8)) * 32767)))
+                wf.writeframes(bytes(frames))
+
+            res = analyze_audio_file(wav_path)
+            self.assertEqual(res["verdict"], "FAKE_FLAC_128K")
+            self.assertEqual(res["metadata"]["sample_rate"], 44100)
+
+            scan = scan_library_folder(tmp)
+            self.assertEqual(scan["total_scanned"], 1)
+            self.assertEqual(scan["counts"]["fake"], 1)
+
+    def test_ifi_alsa_stream0_parser_and_stereo_matrix(self) -> None:
+        sample_stream0 = (
+            "iFi (by AMR) GO blu at usb-0000:00:14.0-2, high speed : USB Audio\n\n"
+            "Playback:\n"
+            "  Status: Running\n"
+            "    Interface = 1\n"
+            "    Altset = 1\n"
+            "    Momentary freq = 96000 Hz (0xc.0000)\n"
+            "  Interface 1\n"
+            "    Format: S24_3LE\n"
+            "    Channels: 2\n"
+        )
+        parsed = _parse_alsa_stream0(sample_stream0)
+        self.assertTrue(parsed["streaming"])
+        self.assertEqual(parsed["sample_rate"], 96000)
+        self.assertEqual(parsed["bit_depth"], 24)
+        self.assertEqual(parsed["channels"], 2)
+
+        # Stereo matrix neutral vs XSpace wide vs right balance
+        self.assertEqual(stereo_matrix_gains({"xspace_enabled": False, "balance": 0}, True), (1.0, 0.0, 1.0, 0.0))
+        l_l, l_r, r_r, r_l = stereo_matrix_gains({"xspace_enabled": True, "xspace_width": 1.4, "balance": 0}, True)
+        self.assertLess(l_r, 0.0)
+        self.assertEqual(l_l, r_r)
+        bal = stereo_matrix_gains({"xspace_enabled": False, "balance": 50}, True)
+        self.assertAlmostEqual(bal[0], 0.5, places=3)
+        self.assertAlmostEqual(bal[2], 1.0, places=3)
 
 
 class TestEqualizerDSP(unittest.TestCase):
@@ -262,6 +345,70 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.assertEqual(imp["eq"]["mode"], "parametric")
         self.assertEqual(imp["eq"]["parametric_bands"][0]["freq"], 125.0)
         self.assertEqual(imp["eq"]["parametric_bands"][0]["gain"], -3.2)
+
+    def test_sound_enhancements_and_analyzer_http_endpoints(self) -> None:
+        token = self._login()
+
+        # Enable Digital XBass+, XSpace Width, and Loudness Contour
+        status, res = self._req(
+            "/api/eq",
+            "POST",
+            {
+                "enhancements": {
+                    "xbass_enabled": True,
+                    "xbass_db": 4.5,
+                    "xspace_enabled": True,
+                    "xspace_width": 1.35,
+                    "loudness_enabled": True,
+                    "loudness_level": 50,
+                    "balance": -10,
+                }
+            },
+            token=token,
+        )
+        self.assertEqual(status, 200)
+        enh = res["eq"]["enhancements"]
+        self.assertTrue(enh["xbass_enabled"])
+        self.assertEqual(enh["xbass_db"], 4.5)
+        self.assertEqual(enh["xspace_width"], 1.35)
+        self.assertEqual(enh["balance"], -10)
+        self.assertTrue(res["state"]["ifi"]["connected"])
+
+        # Run Master Quality Analyzer demo sample via API
+        status, demo_res = self._req("/api/analyzer/demo", "POST", {"sample": "upsampled_hires"}, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(demo_res["analysis"]["verdict"], "UPSAMPLED_CD")
+        self.assertTrue(demo_res["analysis"]["metadata"]["padded_24bit"])
+
+        # Test binary WAV upload via /api/analyzer/upload
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "upload_test.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                buf = bytearray()
+                for n in range(4096):
+                    s = 0.5 * math.sin(2.0 * math.pi * 1000.0 * n / 44100)
+                    buf.extend(struct.pack("<h", int(s * 32767)))
+                wf.writeframes(bytes(buf))
+            raw_bytes = wav_path.read_bytes()
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/analyzer/upload",
+            data=raw_bytes,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Bouncer-Token": token,
+                "X-Filename": "upload_test.wav",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            up_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(up_res["ok"])
+            self.assertEqual(up_res["analysis"]["filename"], "upload_test.wav")
 
 
 if __name__ == "__main__":

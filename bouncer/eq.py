@@ -199,6 +199,114 @@ def built_in_presets() -> list[dict[str, Any]]:
     ]
 
 
+def default_enhancements() -> dict[str, Any]:
+    """Analog-inspired iFi GO blu Studio DSP sound enhancements."""
+    return {
+        "xbass_enabled": False,
+        "xbass_db": 3.5,          # 0.0 to 8.0 dB sub-bass shelf at 62 Hz
+        "xspace_enabled": False,
+        "xspace_width": 1.25,     # 0.65 (Crossfeed) .. 1.00 (Neutral) .. 1.50 (XSpace Wide)
+        "loudness_enabled": False,
+        "loudness_level": 40,     # 0 to 100% Fletcher-Munson equal-loudness contour
+        "subsonic_enabled": False,
+        "subsonic_hz": 26.0,      # 20 to 50 Hz rumble filter protecting KRK 10s + Eris
+        "balance": 0,             # -100 (Full Left) .. 0 (Center) .. +100 (Full Right)
+    }
+
+
+def sanitize_enhancements(raw: dict[str, Any] | None) -> dict[str, Any]:
+    base = default_enhancements()
+    if isinstance(raw, dict):
+        base.update(raw)
+    return {
+        "xbass_enabled": bool(base.get("xbass_enabled", False)),
+        "xbass_db": round(max(0.0, min(8.0, float(base.get("xbass_db", 3.5)))), 1),
+        "xspace_enabled": bool(base.get("xspace_enabled", False)),
+        "xspace_width": round(max(0.60, min(1.55, float(base.get("xspace_width", 1.25)))), 2),
+        "loudness_enabled": bool(base.get("loudness_enabled", False)),
+        "loudness_level": max(0, min(100, int(base.get("loudness_level", 40)))),
+        "subsonic_enabled": bool(base.get("subsonic_enabled", False)),
+        "subsonic_hz": round(max(18.0, min(55.0, float(base.get("subsonic_hz", 26.0)))), 1),
+        "balance": max(-100, min(100, int(base.get("balance", 0)))),
+    }
+
+
+def enhancement_biquads(enhancements: dict[str, Any], master_enabled: bool = True) -> list[dict[str, Any]]:
+    """Convert active Sound Enhancements into equivalent biquad filters for curve & DSP."""
+    enh = sanitize_enhancements(enhancements)
+    on = bool(master_enabled)
+    xbass_gain = enh["xbass_db"] if (on and enh["xbass_enabled"]) else 0.0
+    xbass_trim = round(-0.25 * xbass_gain, 2) if xbass_gain > 0 else 0.0
+    loud_scale = (enh["loudness_level"] / 100.0) if (on and enh["loudness_enabled"]) else 0.0
+    loud_lo = round(5.5 * loud_scale, 2)
+    loud_hi = round(3.0 * loud_scale, 2)
+    sub_on = on and enh["subsonic_enabled"]
+    return [
+        {
+            "name": "enh_subsonic",
+            "enabled": sub_on,
+            "type": "highpass",
+            "freq": enh["subsonic_hz"] if sub_on else 1.0,
+            "gain": 0.0,
+            "q": 0.71,
+        },
+        {
+            "name": "enh_xbass",
+            "enabled": xbass_gain > 0,
+            "type": "lowshelf",
+            "freq": 62.0,
+            "gain": xbass_gain,
+            "q": 0.71,
+        },
+        {
+            "name": "enh_xbass_trim",
+            "enabled": xbass_gain > 0,
+            "type": "peaking",
+            "freq": 150.0,
+            "gain": xbass_trim,
+            "q": 1.4,
+        },
+        {
+            "name": "enh_loud_lo",
+            "enabled": loud_lo > 0,
+            "type": "lowshelf",
+            "freq": 85.0,
+            "gain": loud_lo,
+            "q": 0.71,
+        },
+        {
+            "name": "enh_loud_hi",
+            "enabled": loud_hi > 0,
+            "type": "highshelf",
+            "freq": 9500.0,
+            "gain": loud_hi,
+            "q": 0.71,
+        },
+    ]
+
+
+def stereo_matrix_gains(enhancements: dict[str, Any], master_enabled: bool = True) -> tuple[float, float, float, float]:
+    """Compute (L_from_L, L_from_R, R_from_R, R_from_L) for XSpace width/crossfeed + L/R balance."""
+    enh = sanitize_enhancements(enhancements)
+    width = enh["xspace_width"] if (master_enabled and enh["xspace_enabled"]) else 1.0
+    # M/S stereo width: L' = 0.5*(1+w)*L + 0.5*(1-w)*R, normalized so max boost doesn't clip
+    same = 0.5 * (1.0 + width)
+    cross = 0.5 * (1.0 - width)
+    norm = max(1.0, abs(same) + abs(cross))
+    same /= norm
+    cross /= norm
+
+    bal = enh["balance"] / 100.0 if master_enabled else 0.0
+    left_scale = 1.0 if bal <= 0 else max(0.0, 1.0 - bal)
+    right_scale = 1.0 if bal >= 0 else max(0.0, 1.0 + bal)
+    return (
+        round(same * left_scale, 4),
+        round(cross * left_scale, 4),
+        round(same * right_scale, 4),
+        round(cross * right_scale, 4),
+    )
+
+
 def default_eq_state() -> dict[str, Any]:
     return {
         "enabled": True,
@@ -207,6 +315,7 @@ def default_eq_state() -> dict[str, Any]:
         "active_preset": "flat",
         "graphic_gains": default_graphic_gains(),
         "parametric_bands": default_parametric_bands(),
+        "enhancements": default_enhancements(),
         "custom_presets": [],
     }
 
@@ -337,8 +446,8 @@ def band_response_db(band: dict[str, Any], eval_freq: float, fs: float = 48000.0
 
 
 def compute_recommended_preamp(eq_state: dict[str, Any]) -> float:
-    """Calculate negative preamp headroom (dB) so peak boost never clips 0 dBFS."""
-    bands = active_filter_bands(eq_state)
+    """Calculate negative preamp headroom (dB) so peak boost across EQ + enhancements never clips."""
+    bands = active_filter_bands(eq_state) + enhancement_biquads(eq_state.get("enhancements") or {}, True)
     max_boost = 0.0
     # Sample 96 logarithmically spaced points from 20 Hz to 20 kHz
     for i in range(96):
@@ -410,48 +519,80 @@ def export_apo_text(eq_state: dict[str, Any]) -> str:
 
 
 def generate_pipewire_filter_conf(eq_state: dict[str, Any], target_sink: str = "") -> str:
-    """Generate a PipeWire libpipewire-module-filter-chain config for the active EQ."""
+    """Generate a stereo PipeWire libpipewire-module-filter-chain config for EQ + Sound Enhancements."""
     enabled = bool(eq_state.get("enabled", True))
     preamp = float(eq_state.get("preamp", 0.0)) if enabled else 0.0
     bands = active_filter_bands(eq_state)
+    enh_filters = enhancement_biquads(eq_state.get("enhancements") or {}, enabled)
+    l_from_l, l_from_r, r_from_r, r_from_l = stereo_matrix_gains(eq_state.get("enhancements") or {}, enabled)
 
-    nodes: list[str] = [
-        (
-            "                    {\n"
-            "                        type  = builtin\n"
-            "                        name  = preamp\n"
-            "                        label = bq_highshelf\n"
-            f"                        control = {{ \"Freq\" = 0.0 \"Q\" = 1.0 \"Gain\" = {preamp:.2f} }}\n"
-            "                    }"
-        )
-    ]
-
+    nodes: list[str] = []
     links: list[str] = []
-    prev_name = "preamp"
-    for i, band in enumerate(bands, start=1):
-        name = f"eq_band_{i}"
-        label = VALID_FILTER_TYPES.get(band["type"], "bq_peaking")
-        band_on = enabled and bool(band.get("enabled", True))
-        # When bypassed/disabled, neutralize gain (or move highpass/lowpass out of band)
-        gain = float(band["gain"]) if band_on else 0.0
-        freq = float(band["freq"])
-        if not band_on and label == "bq_highpass":
-            freq = 1.0
-        elif not band_on and label == "bq_lowpass":
-            freq = 24000.0
-        q = float(band["q"])
+
+    def add_biquad_node(node_name: str, label: str, freq: float, q: float, gain: float) -> None:
         nodes.append(
             (
                 "                    {\n"
                 "                        type  = builtin\n"
-                f"                        name  = {name}\n"
+                f"                        name  = {node_name}\n"
                 f"                        label = {label}\n"
-                f"                        control = {{ \"Freq\" = {freq:.1f} \"Q\" = {q:.2f} \"Gain\" = {gain:.2f} }}\n"
+                f'                        control = {{ "Freq" = {freq:.1f} "Q" = {q:.2f} "Gain" = {gain:.2f} }}\n'
                 "                    }"
             )
         )
-        links.append(f"                    {{ output = \"{prev_name}:Out\" input = \"{name}:In\" }}")
-        prev_name = name
+
+    for ch in ("L", "R"):
+        prev_name = f"preamp_{ch}"
+        add_biquad_node(prev_name, "bq_highshelf", 0.0, 1.0, preamp)
+
+        for ef in enh_filters:
+            ename = f"{ef['name']}_{ch}"
+            label = VALID_FILTER_TYPES.get(ef["type"], "bq_peaking")
+            add_biquad_node(ename, label, float(ef["freq"]), float(ef["q"]), float(ef["gain"]))
+            links.append(f'                    {{ output = "{prev_name}:Out" input = "{ename}:In" }}')
+            prev_name = ename
+
+        for i, band in enumerate(bands, start=1):
+            bname = f"eq_band_{i}_{ch}"
+            label = VALID_FILTER_TYPES.get(band["type"], "bq_peaking")
+            band_on = enabled and bool(band.get("enabled", True))
+            gain = float(band["gain"]) if band_on else 0.0
+            freq = float(band["freq"])
+            if not band_on and label == "bq_highpass":
+                freq = 1.0
+            elif not band_on and label == "bq_lowpass":
+                freq = 24000.0
+            add_biquad_node(bname, label, freq, float(band["q"]), gain)
+            links.append(f'                    {{ output = "{prev_name}:Out" input = "{bname}:In" }}')
+            prev_name = bname
+
+    # Stereo stage mixer for XSpace Stereo Width / Headphone Crossfeed + L/R Balance
+    last_l = f"eq_band_{len(bands)}_L"
+    last_r = f"eq_band_{len(bands)}_R"
+    nodes.append(
+        (
+            "                    {\n"
+            "                        type  = builtin\n"
+            "                        name  = stage_mix_L\n"
+            "                        label = mixer\n"
+            f'                        control = {{ "Gain 1" = {l_from_l:.4f} "Gain 2" = {l_from_r:.4f} }}\n'
+            "                    }"
+        )
+    )
+    nodes.append(
+        (
+            "                    {\n"
+            "                        type  = builtin\n"
+            "                        name  = stage_mix_R\n"
+            "                        label = mixer\n"
+            f'                        control = {{ "Gain 1" = {r_from_r:.4f} "Gain 2" = {r_from_l:.4f} }}\n'
+            "                    }"
+        )
+    )
+    links.append(f'                    {{ output = "{last_l}:Out" input = "stage_mix_L:In 1" }}')
+    links.append(f'                    {{ output = "{last_r}:Out" input = "stage_mix_L:In 2" }}')
+    links.append(f'                    {{ output = "{last_r}:Out" input = "stage_mix_R:In 1" }}')
+    links.append(f'                    {{ output = "{last_l}:Out" input = "stage_mix_R:In 2" }}')
 
     target_line = ""
     if target_sink and target_sink != EQ_SINK_NODE_NAME:
@@ -462,7 +603,7 @@ def generate_pipewire_filter_conf(eq_state: dict[str, Any], target_sink: str = "
     links_str = "\n".join(links)
 
     return (
-        "# Auto-generated by BT Bouncer — PipeWire Parametric & Graphic DSP EQ\n"
+        "# Auto-generated by iFi GO blu Studio / BT Bouncer — Stereo PipeWire DSP\n"
         "context.properties = {\n"
         "    log.level = 0\n"
         "}\n\n"
@@ -480,8 +621,8 @@ def generate_pipewire_filter_conf(eq_state: dict[str, Any], target_sink: str = "
         "    { name = libpipewire-module-adapter }\n"
         "    { name = libpipewire-module-filter-chain\n"
         "        args = {\n"
-        '            node.description = "BT Bouncer DSP EQ"\n'
-        '            media.name       = "BT Bouncer DSP EQ"\n'
+        '            node.description = "iFi GO blu Studio DSP"\n'
+        '            media.name       = "iFi GO blu Studio DSP"\n'
         "            filter.graph = {\n"
         "                nodes = [\n"
         f"{nodes_str}\n"
@@ -489,6 +630,8 @@ def generate_pipewire_filter_conf(eq_state: dict[str, Any], target_sink: str = "
         "                links = [\n"
         f"{links_str}\n"
         "                ]\n"
+        '                inputs  = [ "preamp_L:In" "preamp_R:In" ]\n'
+        '                outputs = [ "stage_mix_L:Out" "stage_mix_R:Out" ]\n'
         "            }\n"
         "            audio.channels = 2\n"
         "            audio.position = [ FL FR ]\n"
@@ -508,7 +651,7 @@ def generate_pipewire_filter_conf(eq_state: dict[str, Any], target_sink: str = "
 
 
 class EqualizerEngine:
-    """Manages persistent EQ state, presets, APO import/export, and live PipeWire DSP."""
+    """Manages persistent EQ + Sound Enhancements state, presets, APO import/export, and live PipeWire DSP."""
 
     def __init__(self, config: ConfigStore, demo: bool = False) -> None:
         self.config = config
@@ -541,6 +684,8 @@ class EqualizerEngine:
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             eq = deepcopy(self.config.get("eq") or default_eq_state())
+            enh = sanitize_enhancements(eq.get("enhancements"))
+            eq["enhancements"] = enh
             return {
                 "enabled": bool(eq.get("enabled", True)),
                 "mode": eq.get("mode", "graphic"),
@@ -550,6 +695,7 @@ class EqualizerEngine:
                 "graphic_freqs": list(GRAPHIC_FREQS),
                 "graphic_gains": sanitize_graphic_gains(eq.get("graphic_gains", [])),
                 "parametric_bands": [sanitize_band(b, i) for i, b in enumerate((eq.get("parametric_bands") or default_parametric_bands())[:10])],
+                "enhancements": enh,
                 "presets": built_in_presets() + list(eq.get("custom_presets", [])),
                 "apo_text": export_apo_text(eq),
                 "dsp": {
@@ -588,6 +734,11 @@ class EqualizerEngine:
                     sanitize_band(b, i) for i, b in enumerate(payload["parametric_bands"][:10])
                 ]
                 eq["active_preset"] = payload.get("active_preset", "custom")
+
+            if "enhancements" in payload and isinstance(payload["enhancements"], dict):
+                merged_enh = sanitize_enhancements(eq.get("enhancements"))
+                merged_enh.update(payload["enhancements"])
+                eq["enhancements"] = sanitize_enhancements(merged_enh)
 
             if payload.get("auto_preamp"):
                 eq["preamp"] = compute_recommended_preamp(eq)
@@ -702,7 +853,6 @@ class EqualizerEngine:
         return None
 
     def _apply_to_pipewire(self, eq: dict[str, Any], target_sink: str = "", force_restart: bool = False) -> None:
-        # Always write the latest PipeWire config file so users can inspect or reuse it
         sink_target = target_sink or str(self.config.get("preferred_sink") or "")
         conf_text = generate_pipewire_filter_conf(eq, target_sink=sink_target)
         try:
@@ -731,7 +881,6 @@ class EqualizerEngine:
                 )
                 self._last_topology = topology
                 self._dsp_error = ""
-                # Route streams to the EQ virtual sink once PipeWire registers it
                 if self._pactl:
                     time.sleep(0.35)
                     subprocess.run(
@@ -745,25 +894,43 @@ class EqualizerEngine:
                 self._proc = None
             return
 
-        # Fast path: live zero-dropout parameter update via pw-cli
+        # Fast path: live zero-dropout parameter update via pw-cli across both L/R channels
         node_id = self._find_eq_node_id()
         if node_id is None:
             return
         enabled = bool(eq.get("enabled", True))
         preamp = float(eq.get("preamp", 0.0)) if enabled else 0.0
-        param_parts = [f'"preamp:Gain" {preamp:.2f}']
-        for i, band in enumerate(bands, start=1):
-            band_on = enabled and bool(band.get("enabled", True))
-            gain = float(band["gain"]) if band_on else 0.0
-            freq = float(band["freq"])
-            if not band_on and band["type"] == "highpass":
-                freq = 1.0
-            elif not band_on and band["type"] == "lowpass":
-                freq = 24000.0
-            q = float(band["q"])
-            param_parts.append(f'"eq_band_{i}:Freq" {freq:.1f}')
-            param_parts.append(f'"eq_band_{i}:Q" {q:.2f}')
-            param_parts.append(f'"eq_band_{i}:Gain" {gain:.2f}')
+        enh_filters = enhancement_biquads(eq.get("enhancements") or {}, enabled)
+        l_from_l, l_from_r, r_from_r, r_from_l = stereo_matrix_gains(eq.get("enhancements") or {}, enabled)
+
+        param_parts: list[str] = []
+        for ch in ("L", "R"):
+            param_parts.append(f'"preamp_{ch}:Gain" {preamp:.2f}')
+            for ef in enh_filters:
+                param_parts.append(f'"{ef["name"]}_{ch}:Freq" {float(ef["freq"]):.1f}')
+                param_parts.append(f'"{ef["name"]}_{ch}:Q" {float(ef["q"]):.2f}')
+                param_parts.append(f'"{ef["name"]}_{ch}:Gain" {float(ef["gain"]):.2f}')
+            for i, band in enumerate(bands, start=1):
+                band_on = enabled and bool(band.get("enabled", True))
+                gain = float(band["gain"]) if band_on else 0.0
+                freq = float(band["freq"])
+                if not band_on and band["type"] == "highpass":
+                    freq = 1.0
+                elif not band_on and band["type"] == "lowpass":
+                    freq = 24000.0
+                q = float(band["q"])
+                param_parts.append(f'"eq_band_{i}_{ch}:Freq" {freq:.1f}')
+                param_parts.append(f'"eq_band_{i}_{ch}:Q" {q:.2f}')
+                param_parts.append(f'"eq_band_{i}_{ch}:Gain" {gain:.2f}')
+
+        param_parts.extend(
+            [
+                f'"stage_mix_L:Gain 1" {l_from_l:.4f}',
+                f'"stage_mix_L:Gain 2" {l_from_r:.4f}',
+                f'"stage_mix_R:Gain 1" {r_from_r:.4f}',
+                f'"stage_mix_R:Gain 2" {r_from_l:.4f}',
+            ]
+        )
 
         props_arg = "{ params = [ " + " ".join(param_parts) + " ] }"
         proc = subprocess.run(

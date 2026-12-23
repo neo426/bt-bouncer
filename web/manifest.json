@@ -1,9 +1,16 @@
 {
-  "name": "BT Bouncer — Hi-Fi Hub",
-  "short_name": "BT Bouncer",
-  "description": "Take back control of your home Bluetooth & DAC audio rig over Wi-Fi.",
+  "name": "iFi GO blu Studio",
+  "short_name": "GO blu Studio",
+  "description": "Standalone companion app for iFi GO blu with Parametric EQ, Sound Enhancements DSP, Fake FLAC Master Analyzer, and Bluetooth Bouncer.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#111215",
-  "theme_color": "#111215"
+  "background_color": "#101114",
+  "theme_color": "#101114",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
 }
