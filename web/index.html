@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="BT Bouncer — Local Wi-Fi Bluetooth & Hi-Fi DAC takeover console for Linux." />
+  <meta name="theme-color" content="#111215" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>BT Bouncer — Hi-Fi Control Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Host PIN Lock Screen -->
+  <section id="auth-screen" class="auth-screen" aria-label="Host PIN Authentication">
+    <div class="auth-chassis">
+      <div class="auth-brand">
+        <div class="dial-mark" aria-hidden="true">
+          <span class="dial-notch"></span>
+        </div>
+        <div>
+          <h1 id="auth-hub-title">BT Bouncer</h1>
+          <p class="auth-subtitle">Host-only audio takeover console</p>
+        </div>
+      </div>
+
+      <form id="pin-form" class="pin-form" autocomplete="off">
+        <label for="pin-input" class="field-label">Host PIN</label>
+        <input
+          id="pin-input"
+          type="password"
+          inputmode="numeric"
+          placeholder="Enter PIN"
+          maxlength="32"
+          required
+          autofocus
+        />
+        <p id="auth-error" class="error-text" role="alert" hidden></p>
+        <p id="demo-pin-hint" class="hint-text" hidden>Demo simulation active — default PIN is <code>1234</code></p>
+        <button id="pin-submit-btn" type="submit" class="btn btn-primary btn-block">
+          Unlock Console
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main Hi-Fi Console -->
+  <div id="console-app" class="console-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="dial-mark small" aria-hidden="true">
+          <span class="dial-notch"></span>
+        </div>
+        <div class="topbar-title-group">
+          <h1 id="hub-name">Living Room Hi-Fi</h1>
+          <div class="status-line">
+            <span id="adapter-led" class="led led-ok" aria-hidden="true"></span>
+            <span id="adapter-status-text">Hub online</span>
+            <span id="mode-tag" class="mono-tag" hidden>DEMO</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="refresh-btn" type="button" class="icon-btn" title="Refresh state" aria-label="Refresh state">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+        <button id="settings-open-btn" type="button" class="icon-btn" title="Settings" aria-label="Open settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+        <button id="logout-btn" type="button" class="icon-btn" title="Lock console" aria-label="Lock console">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="console-grid">
+      <!-- Primary Takeover Deck -->
+      <section class="panel takeover-panel" aria-labelledby="takeover-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="takeover-heading">Speaker Takeover</h2>
+            <p id="active-stream-summary" class="muted-text">Checking active Bluetooth links…</p>
+          </div>
+          <div id="guest-count-indicator" class="status-readout">0 guests live</div>
+        </div>
+
+        <div class="takeover-controls">
+          <button id="takeover-btn" type="button" class="btn btn-takeover">
+            <span class="btn-takeover-title">TAKE OVER SPEAKERS</span>
+            <span class="btn-takeover-sub">Bump all guests · Engage Host Lock · Route to DAC</span>
+          </button>
+
+          <div class="quick-toggles">
+            <label class="toggle-tile" for="host-lock-toggle">
+              <div class="toggle-meta">
+                <span class="toggle-title">Host Lock</span>
+                <span id="host-lock-desc" class="toggle-desc">Auto-bounces guest reconnects</span>
+              </div>
+              <input id="host-lock-toggle" type="checkbox" class="switch-input" />
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+
+            <button id="bump-all-btn" type="button" class="btn btn-danger-outline">
+              Bump Guests Only
+            </button>
+
+            <button id="pairing-btn" type="button" class="btn btn-secondary">
+              <span id="pairing-btn-label">Open Guest Pairing (60s)</span>
+            </button>
+
+            <button id="demo-hijack-btn" type="button" class="btn btn-subtle" hidden>
+              Simulate Guest Reconnect
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Devices List -->
+      <section class="panel devices-panel" aria-labelledby="devices-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="devices-heading">Bluetooth Devices</h2>
+            <p class="muted-text">VIP devices and Output DACs are protected from bumps &amp; Host Lock</p>
+          </div>
+        </div>
+
+        <div id="guest-devices-section" class="device-group">
+          <h3 class="group-label">Guests</h3>
+          <div id="guest-devices-list" class="device-list"></div>
+        </div>
+
+        <div id="protected-devices-section" class="device-group">
+          <h3 class="group-label">Protected Hardware (VIP &amp; DAC Output)</h3>
+          <div id="protected-devices-list" class="device-list"></div>
+        </div>
+      </section>
+
+      <!-- DAC Output & Master Volume Deck -->
+      <section class="panel audio-panel" aria-labelledby="audio-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="audio-heading">DAC Output &amp; Master Level</h2>
+            <p class="muted-text">PipeWire / PulseAudio sink routing</p>
+          </div>
+          <span id="volume-readout" class="volume-readout">62%</span>
+        </div>
+
+        <div class="audio-controls">
+          <div class="field-group">
+            <label for="sink-select" class="field-label">Active Output DAC / Sink</label>
+            <select id="sink-select" class="select-input"></select>
+          </div>
+
+          <div class="volume-row">
+            <button id="mute-btn" type="button" class="btn btn-secondary mute-btn" aria-pressed="false">
+              Mute
+            </button>
+            <input
+              id="volume-slider"
+              type="range"
+              min="0"
+              max="100"
+              value="50"
+              aria-label="Master output volume"
+              class="volume-slider"
+            />
+          </div>
+
+          <div id="now-playing-bar" class="now-playing-bar">
+            <div class="track-meta">
+              <div id="track-title" class="track-title">No local player active</div>
+              <div id="track-artist" class="track-artist">Linux PC media transport (playerctl)</div>
+            </div>
+            <div class="transport-btns">
+              <button id="media-prev-btn" type="button" class="icon-btn" title="Previous" aria-label="Previous track">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
+                </svg>
+              </button>
+              <button id="media-play-btn" type="button" class="icon-btn primary-icon" title="Play / Pause" aria-label="Play or pause">
+                <svg id="media-play-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <path d="M8 5v14l11-7z" />
+                </svg>
+              </button>
+              <button id="media-next-btn" type="button" class="icon-btn" title="Next" aria-label="Next track">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Activity Log -->
+      <section class="panel log-panel" aria-labelledby="log-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="log-heading">Bouncer Log</h2>
+            <p id="lan-url-display" class="muted-text mono-small"></p>
+          </div>
+        </div>
+        <ul id="event-list" class="event-list"></ul>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <dialog id="settings-dialog" class="settings-dialog">
+    <div class="dialog-header">
+      <h2>Hub Settings</h2>
+      <button id="settings-close-btn" type="button" class="icon-btn" aria-label="Close settings">✕</button>
+    </div>
+
+    <form id="settings-form" class="dialog-body">
+      <div class="field-group">
+        <label for="setting-hub-name" class="field-label">Hub Display Name</label>
+        <input id="setting-hub-name" type="text" maxlength="60" />
+      </div>
+
+      <div class="field-group">
+        <label for="setting-preferred-vip" class="field-label">Auto-Connect VIP Device on Takeover</label>
+        <select id="setting-preferred-vip" class="select-input">
+          <option value="">None (play from Linux PC / wired HiBy R4)</option>
+        </select>
+      </div>
+
+      <div class="field-group">
+        <label for="setting-max-vol" class="field-label">Speaker Safety Volume Cap (%)</label>
+        <input id="setting-max-vol" type="number" min="20" max="100" step="1" />
+      </div>
+
+      <label class="checkbox-row">
+        <input id="setting-block-on-takeover" type="checkbox" />
+        <span>Block kicked guests on Host Takeover (prevents reconnect until unblocked)</span>
+      </label>
+
+      <label class="checkbox-row">
+        <input id="setting-resume-local" type="checkbox" />
+        <span>Auto-resume Linux PC player (<code>playerctl play</code>) on Takeover</span>
+      </label>
+
+      <div class="dialog-actions">
+        <button type="submit" class="btn btn-primary">Save Settings</button>
+      </div>
+    </form>
+
+    <hr class="divider" />
+
+    <form id="change-pin-form" class="dialog-body">
+      <h3 class="group-label">Change Host PIN</h3>
+      <div class="pin-change-grid">
+        <input id="current-pin-input" type="password" inputmode="numeric" placeholder="Current PIN" required />
+        <input id="new-pin-input" type="password" inputmode="numeric" placeholder="New PIN (4+ digits)" required />
+      </div>
+      <p id="pin-change-msg" class="hint-text" hidden></p>
+      <div class="dialog-actions">
+        <button type="submit" class="btn btn-secondary">Update PIN</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

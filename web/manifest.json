@@ -1,0 +1,9 @@
+{
+  "name": "BT Bouncer — Hi-Fi Hub",
+  "short_name": "BT Bouncer",
+  "description": "Take back control of your home Bluetooth & DAC audio rig over Wi-Fi.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111215",
+  "theme_color": "#111215"
+}

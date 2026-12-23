@@ -1,0 +1,452 @@
+"""HTTP API & static web server for BT Bouncer (Python standard library only)."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import secrets
+import socket
+import threading
+import time
+from collections import defaultdict
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .audio import BaseAudioController, create_audio_controller
+from .bluetooth import BaseBluetoothController, DemoBluetoothController, create_bluetooth_controller
+from .config import ConfigStore
+
+SESSION_COOKIE = "bt_bouncer_session"
+SESSION_TTL_SEC = 60 * 60 * 24 * 7  # 7 days
+MAX_LOGIN_ATTEMPTS = 5
+LOGIN_WINDOW_SEC = 60.0
+
+
+def get_lan_ip() -> str:
+    """Best-effort detection of the host's local Wi-Fi/LAN IP address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+class BouncerApp:
+    """Application container holding state, controllers, and auth sessions."""
+
+    def __init__(
+        self,
+        config: ConfigStore,
+        bt: BaseBluetoothController,
+        audio: BaseAudioController,
+        web_dir: Path,
+        demo: bool = False,
+    ) -> None:
+        self.config = config
+        self.bt = bt
+        self.audio = audio
+        self.web_dir = web_dir
+        self.demo = demo
+        self._sessions: dict[str, float] = {}
+        self._failed_logins: dict[str, list[float]] = defaultdict(list)
+        self._auth_lock = threading.Lock()
+
+    def create_session(self) -> str:
+        token = secrets.token_urlsafe(32)
+        with self._auth_lock:
+            self._sessions[token] = time.time() + SESSION_TTL_SEC
+        return token
+
+    def validate_session(self, token: str | None) -> bool:
+        if not token:
+            return False
+        now = time.time()
+        with self._auth_lock:
+            exp = self._sessions.get(token)
+            if not exp:
+                return False
+            if now > exp:
+                self._sessions.pop(token, None)
+                return False
+            return True
+
+    def revoke_session(self, token: str | None) -> None:
+        if not token:
+            return
+        with self._auth_lock:
+            self._sessions.pop(token, None)
+
+    def check_rate_limit(self, client_ip: str) -> bool:
+        """Return True if login attempt is allowed, False if rate-limited."""
+        now = time.time()
+        with self._auth_lock:
+            recent = [t for t in self._failed_logins[client_ip] if now - t < LOGIN_WINDOW_SEC]
+            self._failed_logins[client_ip] = recent
+            return len(recent) < MAX_LOGIN_ATTEMPTS
+
+    def record_failed_login(self, client_ip: str) -> None:
+        with self._auth_lock:
+            self._failed_logins[client_ip].append(time.time())
+
+    def clear_failed_logins(self, client_ip: str) -> None:
+        with self._auth_lock:
+            self._failed_logins.pop(client_ip, None)
+
+    def host_takeover(
+        self,
+        engage_lock: bool = True,
+        block_guests: bool | None = None,
+        connect_vip: bool = True,
+        resume_local: bool | None = None,
+    ) -> dict[str, Any]:
+        """Execute full Host Takeover sequence."""
+        settings = self.config.public_settings()
+        should_block = settings["block_on_takeover"] if block_guests is None else bool(block_guests)
+        should_resume = settings["resume_local_on_takeover"] if resume_local is None else bool(resume_local)
+
+        # 1. Close guest pairing window immediately
+        self.bt.set_discoverable(False)
+
+        # 2. Bump (and optionally block) all connected guests
+        kicked = self.bt.bump_all_guests(block=should_block)
+
+        # 3. Engage Host Lock watchdog so guests cannot auto-reconnect
+        if engage_lock:
+            self.config.update_settings({"host_lock": True})
+
+        # 4. Route audio back to preferred DAC (e.g. iFi GO blu) and unmute
+        preferred_sink = settings.get("preferred_sink")
+        if preferred_sink:
+            self.audio.set_default_sink(preferred_sink)
+        self.audio.set_mute(False)
+
+        # 5. Reconnect preferred VIP Bluetooth device if configured
+        vip_connected = False
+        vip_mac = settings.get("preferred_vip_mac")
+        if connect_vip and vip_mac:
+            vip_connected = self.bt.connect(vip_mac)
+
+        # 6. Resume local Linux host media player if enabled
+        media_resumed = False
+        if should_resume:
+            res = self.audio.media_control("play")
+            media_resumed = bool(res.get("ok"))
+
+        self.bt.log_event(
+            "takeover",
+            f"HOST TAKEOVER complete — bumped {len(kicked)} guest(s)"
+            + (", Host Lock ON" if engage_lock else "")
+            + (", playback resumed." if media_resumed else "."),
+            level="success",
+        )
+        return {
+            "kicked": kicked,
+            "host_lock": bool(self.config.get("host_lock")),
+            "vip_connected": vip_connected,
+            "media_resumed": media_resumed,
+        }
+
+    def full_state(self) -> dict[str, Any]:
+        return {
+            "mode": {
+                "demo": self.demo,
+                "bluetooth": self.bt.mode,
+                "audio": self.audio.mode,
+            },
+            "adapter": self.bt.adapter_status(),
+            "devices": [d.to_dict() for d in self.bt.list_devices()],
+            "audio": self.audio.status(),
+            "settings": self.config.public_settings(),
+            "events": self.bt.get_events(),
+            "lan_ip": get_lan_ip(),
+        }
+
+
+def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
+    class BouncerHandler(BaseHTTPRequestHandler):
+        server_version = "BTBouncer/1.0"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Keep terminal clean unless debugging
+            pass
+
+        def _extract_token(self) -> str | None:
+            header_tok = self.headers.get("X-Bouncer-Token")
+            if header_tok:
+                return header_tok.strip()
+            cookie_hdr = self.headers.get("Cookie")
+            if cookie_hdr:
+                cookie = SimpleCookie()
+                cookie.load(cookie_hdr)
+                if SESSION_COOKIE in cookie:
+                    return cookie[SESSION_COOKIE].value
+            return None
+
+        def _is_authenticated(self) -> bool:
+            return app.validate_session(self._extract_token())
+
+        def _send_json(
+            self,
+            payload: dict[str, Any],
+            status: int = HTTPStatus.OK,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            if length > 65536:
+                raise ValueError("Payload too large")
+            raw = self.rfile.read(length).decode("utf-8")
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def _serve_static(self, req_path: str) -> None:
+            clean = req_path.lstrip("/") or "index.html"
+            target = (app.web_dir / clean).resolve()
+            web_root = app.web_dir.resolve()
+            if not str(target).startswith(str(web_root)) or not target.is_file():
+                target = web_root / "index.html"
+            if not target.is_file():
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                return
+            mime, _ = mimetypes.guess_type(str(target))
+            data = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/auth/status":
+                self._send_json(
+                    {
+                        "authenticated": self._is_authenticated(),
+                        "demo": app.demo,
+                        "hub_name": app.config.get("hub_name", "Living Room Hi-Fi"),
+                    }
+                )
+                return
+
+            if path == "/api/state":
+                if not self._is_authenticated():
+                    self._send_json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                self._send_json(app.full_state())
+                return
+
+            if path.startswith("/api/"):
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                return
+
+            self._serve_static(path)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+
+            try:
+                body = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/auth/login":
+                if not app.check_rate_limit(client_ip):
+                    self._send_json(
+                        {"error": "Too many PIN attempts. Wait 60 seconds."},
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                    )
+                    return
+                pin = str(body.get("pin", ""))
+                if not app.config.check_pin(pin):
+                    app.record_failed_login(client_ip)
+                    self._send_json({"error": "Incorrect Host PIN"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                app.clear_failed_logins(client_ip)
+                token = app.create_session()
+                cookie = (
+                    f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; "
+                    f"Max-Age={SESSION_TTL_SEC}"
+                )
+                self._send_json(
+                    {"ok": True, "token": token},
+                    extra_headers={"Set-Cookie": cookie},
+                )
+                return
+
+            if path == "/api/auth/logout":
+                app.revoke_session(self._extract_token())
+                cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                self._send_json({"ok": True}, extra_headers={"Set-Cookie": cookie})
+                return
+
+            # All other POST endpoints require Host PIN authentication
+            if not self._is_authenticated():
+                self._send_json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            if path == "/api/auth/change-pin":
+                current_pin = str(body.get("current_pin", ""))
+                new_pin = str(body.get("new_pin", ""))
+                if not app.config.check_pin(current_pin):
+                    self._send_json({"error": "Current PIN is incorrect"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    app.config.set_pin(new_pin)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.bt.log_event("security", "Host PIN updated.")
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/takeover":
+                result = app.host_takeover(
+                    engage_lock=bool(body.get("engage_lock", True)),
+                    block_guests=body.get("block_guests"),
+                    connect_vip=bool(body.get("connect_vip", True)),
+                    resume_local=body.get("resume_local"),
+                )
+                self._send_json({"ok": True, "result": result, "state": app.full_state()})
+                return
+
+            if path == "/api/bump-all":
+                block = bool(body.get("block", False))
+                kicked = app.bt.bump_all_guests(block=block)
+                self._send_json({"ok": True, "kicked": kicked, "state": app.full_state()})
+                return
+
+            if path == "/api/device/disconnect":
+                mac = str(body.get("mac", "")).strip()
+                ok = app.bt.disconnect(mac)
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/device/connect":
+                mac = str(body.get("mac", "")).strip()
+                ok = app.bt.connect(mac)
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/device/block":
+                mac = str(body.get("mac", "")).strip()
+                blocked = bool(body.get("blocked", True))
+                ok = app.bt.block(mac) if blocked else app.bt.unblock(mac)
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/device/role":
+                mac = str(body.get("mac", "")).strip()
+                role = str(body.get("role", "guest")).strip().lower()
+                if role == "vip":
+                    app.config.set_output_device(mac, False)
+                    app.config.set_vip(mac, True)
+                elif role == "output":
+                    app.config.set_vip(mac, False)
+                    app.config.set_output_device(mac, True)
+                else:
+                    app.config.set_vip(mac, False)
+                    app.config.set_output_device(mac, False)
+                app.bt.log_event("role", f"Marked {mac.upper()} as {role.upper()}.")
+                self._send_json({"ok": True, "state": app.full_state()})
+                return
+
+            if path == "/api/pairing":
+                enabled = bool(body.get("enabled", True))
+                timeout_sec = int(body.get("timeout_sec", 60))
+                ok = app.bt.set_discoverable(enabled, timeout_sec=timeout_sec)
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/settings":
+                updated = app.config.update_settings(body)
+                if "host_lock" in body:
+                    status_lbl = "ENGAGED — guests will be auto-bounced" if updated["host_lock"] else "OFF — guests can connect"
+                    app.bt.log_event("host_lock", f"Host Lock {status_lbl}.")
+                    if updated["host_lock"]:
+                        app.bt.enforce_host_lock()
+                self._send_json({"ok": True, "settings": updated, "state": app.full_state()})
+                return
+
+            if path == "/api/audio/sink":
+                sink = str(body.get("sink", "")).strip()
+                ok = app.audio.set_default_sink(sink)
+                if ok and body.get("save_preferred", True):
+                    app.config.update_settings({"preferred_sink": sink})
+                    app.bt.log_event("audio", f"Switched audio output to {sink}.")
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/audio/volume":
+                vol = app.audio.set_volume(int(body.get("volume", 50)))
+                self._send_json({"ok": True, "volume": vol, "state": app.full_state()})
+                return
+
+            if path == "/api/audio/mute":
+                muted = bool(body.get("muted", False))
+                ok = app.audio.set_mute(muted)
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/audio/media":
+                action = str(body.get("action", "play-pause")).strip()
+                res = app.audio.media_control(action)
+                self._send_json({"ok": res["ok"], "state": app.full_state()})
+                return
+
+            if path == "/api/demo/simulate-guest" and isinstance(app.bt, DemoBluetoothController):
+                mac = str(body.get("mac", "DC:56:E7:44:2B:90"))
+                ok = app.bt.simulate_guest_hijack(mac)
+                if ok and app.config.get("host_lock", False):
+                    app.bt.enforce_host_lock()
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+    return BouncerHandler
+
+
+def create_server(
+    host: str = "0.0.0.0",
+    port: int = 8765,
+    config_path: Path | str | None = None,
+    explicit_pin: str | None = None,
+    demo: bool = False,
+) -> tuple[ThreadingHTTPServer, BouncerApp, str | None]:
+    config = ConfigStore(config_path)
+    initial_pin = config.ensure_pin("1234" if (demo and not explicit_pin and not config.get("pin_hash")) else explicit_pin)
+    bt = create_bluetooth_controller(config, demo=demo)
+    audio = create_audio_controller(config, demo=demo)
+    web_dir = Path(__file__).resolve().parent.parent / "web"
+    app = BouncerApp(config=config, bt=bt, audio=audio, web_dir=web_dir, demo=demo)
+    bt.start_watchdog()
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    httpd.daemon_threads = True
+    return httpd, app, initial_pin
