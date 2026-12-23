@@ -8,12 +8,16 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${PORT:-8765}"
 URL="http://127.0.0.1:${PORT}"
+PYTHON_BIN="${APP_DIR}/.venv/bin/python"
+if [ ! -x "${PYTHON_BIN}" ]; then
+  PYTHON_BIN="python3"
+fi
 
 # Start backend if port isn't already listening
-if ! python3 -c "import socket; s=socket.socket(); s.settimeout(0.5); s.connect(('127.0.0.1', ${PORT}))" 2>/dev/null; then
-  nohup python3 "${APP_DIR}/run.py" --host 0.0.0.0 --port "${PORT}" >/tmp/ifi-go-blu-studio.log 2>&1 &
+if ! "${PYTHON_BIN}" -c "import socket; s=socket.socket(); s.settimeout(0.5); s.connect(('127.0.0.1', ${PORT}))" 2>/dev/null; then
+  nohup "${PYTHON_BIN}" "${APP_DIR}/run.py" --host 0.0.0.0 --port "${PORT}" >/tmp/ifi-go-blu-studio.log 2>&1 &
   for _ in $(seq 1 25); do
-    if python3 -c "import socket; s=socket.socket(); s.settimeout(0.3); s.connect(('127.0.0.1', ${PORT}))" 2>/dev/null; then
+    if "${PYTHON_BIN}" -c "import socket; s=socket.socket(); s.settimeout(0.3); s.connect(('127.0.0.1', ${PORT}))" 2>/dev/null; then
       break
     fi
     sleep 0.2

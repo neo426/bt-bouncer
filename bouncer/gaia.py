@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -362,6 +364,36 @@ def is_bleak_available() -> bool:
     return importlib.util.find_spec("bleak") is not None
 
 
+def _find_connected_bluez_le_device() -> tuple[str, str] | None:
+    """Return (mac, name) if `LE-GO blu` is already connected in BlueZ.
+
+    A connected BLE peripheral stops advertising, so BleakScanner won't see it—
+    connecting directly to its active BlueZ MAC works immediately.
+    """
+    try:
+        proc = subprocess.run(
+            ["bluetoothctl", "devices", "Connected"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            m = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.+)", line.strip())
+            if not m:
+                continue
+            mac, name = m.group(1).upper(), m.group(2).strip()
+            name_l = name.lower()
+            # Prefer LE-GO blu specifically (Classic "GO blu" does not expose GATT GAIA)
+            if "le-go" in name_l or ("le" in name_l and "go blu" in name_l):
+                return mac, name
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
 async def _run_bleak_probe_async(
     address: str | None = None,
     scan_timeout: float = 8.0,
@@ -370,27 +402,36 @@ async def _run_bleak_probe_async(
     """Connect to LE-GO blu using bleak and execute the safe read-only GAIA sweep."""
     from bleak import BleakClient, BleakScanner  # type: ignore[import-not-found]
 
-    target_dev = None
-    target_addr = (address or "").strip()
+    target_ref: Any = None
+    device_name = "LE-GO blu"
+    device_addr = (address or "").strip()
 
-    if target_addr:
-        target_dev = await BleakScanner.find_device_by_address(target_addr, timeout=scan_timeout)
+    # 1. Check already-connected BlueZ BLE devices FIRST (connected BLE stops advertising)
+    connected = _find_connected_bluez_le_device()
+    if connected:
+        device_addr, device_name = connected
+        target_ref = device_addr
 
-    if target_dev is None:
-        discovered = await BleakScanner.discover(timeout=scan_timeout)
-        for dev in discovered:
-            name_l = (dev.name or "").lower()
-            if any(h in name_l for h in DEFAULT_BLE_NAME_HINTS) or (
-                target_addr and dev.address.upper() == target_addr.upper()
+    # 2. If not already connected, scan by name / GAIA service UUID (handles rotating RPA MACs)
+    if target_ref is None:
+        discovered = await BleakScanner.discover(timeout=scan_timeout, return_adv=True)
+        for dev, adv in discovered.values():
+            name_l = (dev.name or adv.local_name or "").lower()
+            uuids = [u.lower() for u in (adv.service_uuids or [])]
+            if (
+                GAIA_SERVICE_UUID in uuids
+                or any(h in name_l for h in DEFAULT_BLE_NAME_HINTS)
+                or (device_addr and dev.address.upper() == device_addr.upper())
             ):
-                target_dev = dev
+                target_ref = dev
+                device_name = dev.name or adv.local_name or "LE-GO blu"
+                device_addr = dev.address
                 break
 
-    if target_dev is None:
-        hint = target_addr or DEFAULT_KNOWN_BLE_MAC
+    if target_ref is None:
         raise RuntimeError(
-            f"Could not find 'LE-GO blu' ({hint}) over BLE. "
-            "Make sure the iFi GO blu is powered on, nearby, and not locked exclusively by another phone's BLE app."
+            "Could not find 'LE-GO blu' over BLE (neither already connected in BlueZ nor advertising). "
+            "Make sure the iFi GO blu is powered on, nearby, and not locked by another phone's BLE link."
         )
 
     results: list[dict[str, Any]] = []
@@ -399,7 +440,7 @@ async def _run_bleak_probe_async(
     def _on_notify(_sender: Any, data: bytearray) -> None:
         pending_queue.put_nowait(bytes(data))
 
-    async with BleakClient(target_dev, timeout=12.0) as client:
+    async with BleakClient(target_ref, timeout=12.0) as client:
         # Verify GAIA service is exposed
         await client.start_notify(GAIA_RESPONSE_UUID, _on_notify)
         try:
@@ -437,8 +478,8 @@ async def _run_bleak_probe_async(
                 pass
 
     return summarize_probe_results(
-        device_name=target_dev.name or "LE-GO blu",
-        device_address=target_dev.address,
+        device_name=device_name,
+        device_address=device_addr,
         results=results,
         source="linux-bleak",
     )

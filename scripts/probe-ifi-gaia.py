@@ -24,8 +24,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Safe read-only Qualcomm GAIA BLE prober for iFi GO blu")
     parser.add_argument(
         "--address",
-        default=DEFAULT_KNOWN_BLE_MAC,
-        help=f"BLE MAC address hint (default: {DEFAULT_KNOWN_BLE_MAC}; falls back to name scan for 'LE-GO blu')",
+        default="",
+        help="Optional BLE MAC address (default: auto-detect already-connected LE-GO blu or scan by GAIA service/name)",
     )
     parser.add_argument("--timeout", type=float, default=8.0, help="BLE scan timeout in seconds (default: 8.0)")
     parser.add_argument("--out", default="ifi-gaia-report.json", help="Output JSON report path")
@@ -37,7 +37,7 @@ def main() -> int:
         print("Install it with:  python3 -m pip install --user bleak", file=sys.stderr)
         return 2
 
-    print(f"Scanning for iFi GO blu BLE GAIA service (hint: {args.address})...")
+    print(f"Looking for iFi GO blu BLE GAIA service ({args.address or 'connected BlueZ or live scan'})...")
     try:
         report = run_linux_ble_probe(address=args.address, scan_timeout=args.timeout, demo=args.demo)
     except Exception as exc:
