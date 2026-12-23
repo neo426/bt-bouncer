@@ -587,7 +587,7 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 try:
                     report = run_linux_ble_probe(address=address, demo=app.demo)
                 except Exception as exc:
-                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    self._send_json({"error": str(exc) or repr(exc)}, HTTPStatus.BAD_REQUEST)
                     return
                 app.gaia_report = report
                 s = report.get("summary") or {}

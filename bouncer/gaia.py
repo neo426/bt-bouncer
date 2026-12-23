@@ -442,7 +442,16 @@ async def _run_bleak_probe_async(
 
     async with BleakClient(target_ref, timeout=12.0) as client:
         # Verify GAIA service is exposed
-        await client.start_notify(GAIA_RESPONSE_UUID, _on_notify)
+        try:
+            await client.start_notify(GAIA_RESPONSE_UUID, _on_notify)
+        except Exception as exc:
+            detail = str(exc) or repr(exc)
+            if "14" in detail or "unlikely" in detail.lower():
+                raise RuntimeError(
+                    f"iFi GO blu rejected BLE GAIA notifications ({detail}). "
+                    "The original GO blu locks its BLE GAIA port for iFi's OTA firmware updater—use PipeWire DSP EQ & Classic BT/USB-C telemetry instead."
+                ) from exc
+            raise RuntimeError(f"Failed to subscribe to GAIA responses ({detail})") from exc
         try:
             for spec in SAFE_READ_ONLY_PROBES:
                 # Drain any stale notifications

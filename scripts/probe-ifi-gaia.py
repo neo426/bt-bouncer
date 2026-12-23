@@ -41,7 +41,7 @@ def main() -> int:
     try:
         report = run_linux_ble_probe(address=args.address, scan_timeout=args.timeout, demo=args.demo)
     except Exception as exc:
-        print(f"PROBE FAILED: {exc}", file=sys.stderr)
+        print(f"PROBE FAILED: {str(exc) or repr(exc)}", file=sys.stderr)
         return 1
 
     out_path = Path(args.out).resolve()
