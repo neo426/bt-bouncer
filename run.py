@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
+import threading
 from pathlib import Path
 
 from bouncer.server import create_server, get_lan_ip
@@ -51,12 +52,17 @@ def main() -> int:
         print("  Host PIN   : [already configured — use --pin XXXX to reset]")
     print("\n  Press Ctrl+C to stop.\n", flush=True)
 
+    shutting_down = False
+
     def _handle_signal(_signum: int, _frame: object) -> None:
-        print("\nShutting down BT Bouncer...")
-        app.bt.stop_watchdog()
-        app.eq.stop_dsp()
-        httpd.shutdown()
-        sys.exit(0)
+        nonlocal shutting_down
+        if shutting_down:
+            return
+        shutting_down = True
+        print("\nShutting down BT Bouncer...", flush=True)
+        # httpd.shutdown() must be called from a separate thread so it doesn't
+        # deadlock serve_forever() on the main thread.
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
