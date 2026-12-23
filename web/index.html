@@ -354,6 +354,68 @@
       <div class="panel">
         <div class="panel-header">
           <div>
+            <h2>Direct BLE Link (Qualcomm GAIA)</h2>
+            <p class="muted-text">Auto-probes <code>LE-GO blu</code> (<code>00001100</code>) for firmware, exact Li-Po voltage &amp; onboard hardware toggles — zero manual hex needed</p>
+          </div>
+          <span id="gaia-status-badge" class="status-readout">READY</span>
+        </div>
+
+        <div class="gaia-actions">
+          <button id="gaia-webble-btn" type="button" class="btn btn-primary">
+            Connect &amp; Auto-Probe (Web Bluetooth)
+          </button>
+          <button id="gaia-linux-btn" type="button" class="btn btn-secondary">
+            Auto-Probe from Linux PC
+          </button>
+          <button id="gaia-copy-btn" type="button" class="btn btn-subtle" hidden>
+            Copy Report JSON
+          </button>
+        </div>
+
+        <p id="gaia-status-msg" class="hint-text" hidden></p>
+
+        <div class="metrics-grid three-col">
+          <div class="metric-box">
+            <span class="metric-label">Firmware</span>
+            <span id="gaia-fw-val" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">BLE Battery</span>
+            <span id="gaia-batt-val" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">GAIA Protocol</span>
+            <span id="gaia-proto-val" class="metric-val">—</span>
+          </div>
+        </div>
+
+        <div id="gaia-caps-wrap" class="gaia-caps-wrap" hidden>
+          <h3 class="group-label">Unlocked Onboard Hardware Controls</h3>
+          <div id="gaia-caps-list" class="gaia-caps-list"></div>
+        </div>
+
+        <details id="gaia-log-details" class="apo-details" hidden>
+          <summary>Raw GAIA BLE Probe Log</summary>
+          <div class="table-scroll">
+            <table class="scan-table">
+              <thead>
+                <tr>
+                  <th>Probe</th>
+                  <th>TX</th>
+                  <th>RX</th>
+                  <th>Status</th>
+                  <th>Decoded</th>
+                </tr>
+              </thead>
+              <tbody id="gaia-log-tbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
             <h2>Sound Enhancements DSP Rack</h2>
             <p class="muted-text">Real-time stereo PipeWire DSP running ahead of your iFi GO blu (works with every source)</p>
           </div>
@@ -600,6 +662,7 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/eq.js"></script>
   <script src="/analyzer.js"></script>
+  <script src="/gaia.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -250,6 +250,9 @@
     if (studioController) {
       studioController.render(data.ifi, data.eq, data.analyzer);
     }
+    if (gaiaController) {
+      gaiaController.render(data.ifi);
+    }
 
     // LAN info & Activity feed
     const port = window.location.port ? `:${window.location.port}` : "";
@@ -687,6 +690,15 @@
   const studioController =
     typeof window.createStudioController === "function"
       ? window.createStudioController({
+          api,
+          showToast,
+          onStateUpdate: render,
+        })
+      : null;
+
+  const gaiaController =
+    typeof window.createGaiaController === "function"
+      ? window.createGaiaController({
           api,
           showToast,
           onStateUpdate: render,

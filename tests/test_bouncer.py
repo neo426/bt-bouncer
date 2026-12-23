@@ -410,6 +410,47 @@ class TestBouncerHTTPAPI(unittest.TestCase):
             self.assertTrue(up_res["ok"])
             self.assertEqual(up_res["analysis"]["filename"], "upload_test.wav")
 
+    def test_gaia_ble_codec_and_endpoints(self) -> None:
+        from bouncer.gaia import battery_mv_to_percent, decode_gaia_packet, encode_gaia_packet
+
+        pkt = encode_gaia_packet(0x000A, 0x0302)
+        self.assertEqual(pkt.hex().upper(), "000A0302")
+
+        # Decode battery voltage reply (0x0F64 = 3940 mV -> ~73%)
+        batt = decode_gaia_packet(bytes.fromhex("000A8302000F64"), protocol_hint="v2")
+        self.assertTrue(batt["ok"])
+        self.assertEqual(batt["decoded"]["battery_mv"], 3940)
+        self.assertGreater(batt["decoded"]["battery_percent"], 65)
+        self.assertEqual(battery_mv_to_percent(3300), 0)
+        self.assertEqual(battery_mv_to_percent(4200), 100)
+
+        # Decode firmware ASCII reply
+        fw = decode_gaia_packet(bytes.fromhex("000A830400") + b"GOblu-3.05\x00", protocol_hint="v2")
+        self.assertTrue(fw["ok"])
+        self.assertEqual(fw["decoded"]["firmware_version"], "GOblu-3.05")
+
+        # Decode NOT_SUPPORTED reply
+        ns = decode_gaia_packet(bytes.fromhex("000A829001"), protocol_hint="v2")
+        self.assertFalse(ns["ok"])
+        self.assertEqual(ns["status"], "NOT_SUPPORTED")
+
+        # Decode GAIA v3 response (Core feature 0x00, resp pdu_type=2 -> 0x0100, api 3.1)
+        v3 = decode_gaia_packet(bytes.fromhex("001D01000301"), protocol_hint="v3")
+        self.assertTrue(v3["ok"])
+        self.assertEqual(v3["decoded"]["api_version"], "3.1")
+
+        # HTTP endpoints in demo mode
+        token = self._login()
+        status, probe_res = self._req("/api/ifi/gaia/probe", "POST", {}, token=token)
+        self.assertEqual(status, 200)
+        self.assertTrue(probe_res["ok"])
+        self.assertEqual(probe_res["report"]["summary"]["battery_mv"], 3940)
+        self.assertIsNotNone(probe_res["state"]["ifi"]["gaia_report"])
+
+        status, get_res = self._req("/api/ifi/gaia/report", "GET", token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(get_res["report"]["summary"]["battery_mv"], 3940)
+
 
 if __name__ == "__main__":
     unittest.main()

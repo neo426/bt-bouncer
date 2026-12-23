@@ -73,6 +73,19 @@ python3 run.py --port 8765 --pin 2468
 
 ---
 
+## Direct BLE Link (Qualcomm GAIA Auto-Probe)
+
+The iFi GO blu (`LE-GO blu`) exposes a Qualcomm/CSR GAIA BLE service (`00001100-d102-11e1-9b23-00025b00a5a5`). You never need to type manual hex commands:
+
+- **In the App (`iFi GO blu & FX` tab):** Click **Connect & Auto-Probe (Web Bluetooth)** in Chrome/Chromium, or click **Auto-Probe from Linux PC**.
+- **From Linux Terminal (or a local coding agent on your PC):**
+  ```bash
+  python3 -m pip install --user bleak
+  python3 scripts/probe-ifi-gaia.py --out ifi-gaia-report.json
+  ```
+
+---
+
 ## Preview / Demo Mode (No Bluetooth Hardware Needed)
 
 Test the full UI, Host Lock auto-bouncer, and DAC switching anywhere:

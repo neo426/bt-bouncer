@@ -23,6 +23,7 @@ from .audio import BaseAudioController, create_audio_controller
 from .bluetooth import BaseBluetoothController, DemoBluetoothController, create_bluetooth_controller
 from .config import ConfigStore
 from .eq import EQ_SINK_NODE_NAME, EqualizerEngine
+from .gaia import is_bleak_available, run_linux_ble_probe
 from .ifi import get_ifi_status
 
 SESSION_COOKIE = "bt_bouncer_session"
@@ -59,6 +60,7 @@ class BouncerApp:
         self.eq = eq
         self.web_dir = web_dir
         self.demo = demo
+        self.gaia_report: dict[str, Any] | None = None
         self._sessions: dict[str, float] = {}
         self._failed_logins: dict[str, list[float]] = defaultdict(list)
         self._auth_lock = threading.Lock()
@@ -159,6 +161,9 @@ class BouncerApp:
         }
 
     def full_state(self) -> dict[str, Any]:
+        ifi_info = get_ifi_status(self.bt, demo=self.demo)
+        ifi_info["bleak_available"] = is_bleak_available()
+        ifi_info["gaia_report"] = self.gaia_report
         return {
             "mode": {
                 "demo": self.demo,
@@ -170,7 +175,7 @@ class BouncerApp:
             "devices": [d.to_dict() for d in self.bt.list_devices()],
             "audio": self.audio.status(),
             "eq": self.eq.get_state(),
-            "ifi": get_ifi_status(self.bt, demo=self.demo),
+            "ifi": ifi_info,
             "analyzer": {
                 "ffmpeg_available": bool(shutil.which("ffmpeg")),
                 "default_folder": str(Path.home() / "Music"),
@@ -271,6 +276,13 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
                     return
                 self._send_json(app.full_state())
+                return
+
+            if path == "/api/ifi/gaia/report":
+                if not self._is_authenticated():
+                    self._send_json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                self._send_json({"ok": True, "report": app.gaia_report, "bleak_available": is_bleak_available()})
                 return
 
             if path.startswith("/api/"):
@@ -568,6 +580,40 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 sample_kind = str(body.get("sample", "fake_320k")).strip()
                 result = generate_demo_analysis(sample_kind)
                 self._send_json({"ok": True, "analysis": result})
+                return
+
+            if path == "/api/ifi/gaia/probe":
+                address = str(body.get("address", "")).strip() or None
+                try:
+                    report = run_linux_ble_probe(address=address, demo=app.demo)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.gaia_report = report
+                s = report.get("summary") or {}
+                app.bt.log_event(
+                    "gaia",
+                    f"BLE GAIA probe on {report.get('device_name', 'LE-GO blu')}: "
+                    f"{s.get('supported_count', 0)} supported / {s.get('responded_count', 0)} replies.",
+                    level="success" if s.get("supported_count", 0) > 0 else "info",
+                )
+                self._send_json({"ok": True, "report": report, "state": app.full_state()})
+                return
+
+            if path == "/api/ifi/gaia/report":
+                report = body.get("report")
+                if not isinstance(report, dict):
+                    self._send_json({"error": "Missing report object."}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.gaia_report = report
+                s = report.get("summary") or {}
+                app.bt.log_event(
+                    "gaia",
+                    f"Saved Web Bluetooth GAIA report for {report.get('device_name', 'LE-GO blu')} "
+                    f"({s.get('supported_count', 0)} supported command(s)).",
+                    level="success" if s.get("supported_count", 0) > 0 else "info",
+                )
+                self._send_json({"ok": True, "report": report, "state": app.full_state()})
                 return
 
             if path == "/api/demo/simulate-guest" and isinstance(app.bt, DemoBluetoothController):

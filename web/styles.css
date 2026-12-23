@@ -1635,3 +1635,55 @@ input:focus,
   letter-spacing: 0.05em;
   color: var(--text-muted);
 }
+
+/* Direct BLE Qualcomm GAIA Bridge */
+.gaia-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.gaia-caps-wrap {
+  margin-top: 14px;
+}
+
+.gaia-caps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gaia-cap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.mini-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.mini-badge.verdict-pass {
+  background: var(--ok-tint);
+  border-color: rgba(63, 184, 122, 0.45);
+  color: var(--ok);
+}
+
+.mini-badge.verdict-warn {
+  background: var(--warn-tint);
+  border-color: rgba(235, 169, 77, 0.45);
+  color: var(--warn);
+}
