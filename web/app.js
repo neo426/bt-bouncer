@@ -25,6 +25,10 @@
     refreshBtn: document.getElementById("refresh-btn"),
     settingsOpenBtn: document.getElementById("settings-open-btn"),
     logoutBtn: document.getElementById("logout-btn"),
+    navBouncerBtn: document.getElementById("nav-bouncer-btn"),
+    navEqBtn: document.getElementById("nav-eq-btn"),
+    bouncerView: document.getElementById("bouncer-view"),
+    eqView: document.getElementById("eq-view"),
 
     activeStreamSummary: document.getElementById("active-stream-summary"),
     guestCountIndicator: document.getElementById("guest-count-indicator"),
@@ -234,6 +238,11 @@
 
     // Audio sinks & volume
     renderAudio(audio, settings);
+
+    // DSP Equalizer
+    if (eqController && data.eq) {
+      eqController.render(data.eq);
+    }
 
     // LAN info & Activity feed
     const port = window.location.port ? `:${window.location.port}` : "";
@@ -658,6 +667,29 @@
       els.pinChangeMsg.hidden = false;
     }
   });
+
+  const eqController =
+    typeof window.createEQController === "function"
+      ? window.createEQController({
+          api,
+          showToast,
+          onStateUpdate: render,
+        })
+      : null;
+
+  function setActiveTab(tab) {
+    const isEq = tab === "eq";
+    els.navBouncerBtn.classList.toggle("active", !isEq);
+    els.navEqBtn.classList.toggle("active", isEq);
+    els.bouncerView.hidden = isEq;
+    els.eqView.hidden = !isEq;
+    if (isEq && eqController) {
+      requestAnimationFrame(() => eqController.drawGraph());
+    }
+  }
+
+  els.navBouncerBtn.addEventListener("click", () => setActiveTab("bouncer"));
+  els.navEqBtn.addEventListener("click", () => setActiveTab("eq"));
 
   init();
 })();

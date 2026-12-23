@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from .audio import BaseAudioController, create_audio_controller
 from .bluetooth import BaseBluetoothController, DemoBluetoothController, create_bluetooth_controller
 from .config import ConfigStore
+from .eq import EQ_SINK_NODE_NAME, EqualizerEngine
 
 SESSION_COOKIE = "bt_bouncer_session"
 SESSION_TTL_SEC = 60 * 60 * 24 * 7  # 7 days
@@ -44,12 +45,14 @@ class BouncerApp:
         config: ConfigStore,
         bt: BaseBluetoothController,
         audio: BaseAudioController,
+        eq: EqualizerEngine,
         web_dir: Path,
         demo: bool = False,
     ) -> None:
         self.config = config
         self.bt = bt
         self.audio = audio
+        self.eq = eq
         self.web_dir = web_dir
         self.demo = demo
         self._sessions: dict[str, float] = {}
@@ -157,10 +160,12 @@ class BouncerApp:
                 "demo": self.demo,
                 "bluetooth": self.bt.mode,
                 "audio": self.audio.mode,
+                "eq": self.eq.backend_mode,
             },
             "adapter": self.bt.adapter_status(),
             "devices": [d.to_dict() for d in self.bt.list_devices()],
             "audio": self.audio.status(),
+            "eq": self.eq.get_state(),
             "settings": self.config.public_settings(),
             "events": self.bt.get_events(),
             "lan_ip": get_lan_ip(),
@@ -397,9 +402,11 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
             if path == "/api/audio/sink":
                 sink = str(body.get("sink", "")).strip()
                 ok = app.audio.set_default_sink(sink)
-                if ok and body.get("save_preferred", True):
+                if ok and body.get("save_preferred", True) and sink != EQ_SINK_NODE_NAME:
                     app.config.update_settings({"preferred_sink": sink})
                     app.bt.log_event("audio", f"Switched audio output to {sink}.")
+                    if app.eq.is_dsp_running() and not app.demo:
+                        app.eq.start_dsp(target_sink=sink)
                 self._send_json({"ok": ok, "state": app.full_state()})
                 return
 
@@ -418,6 +425,60 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 action = str(body.get("action", "play-pause")).strip()
                 res = app.audio.media_control(action)
                 self._send_json({"ok": res["ok"], "state": app.full_state()})
+                return
+
+            if path == "/api/eq":
+                try:
+                    eq_state = app.eq.update(body, target_sink=str(app.config.get("preferred_sink") or ""))
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                if "enabled" in body:
+                    lbl = "ON" if eq_state["enabled"] else "BYPASSED"
+                    app.bt.log_event("eq", f"DSP Equalizer {lbl}.")
+                elif "mode" in body:
+                    app.bt.log_event("eq", f"Switched EQ to {eq_state['mode'].upper()} mode.")
+                self._send_json({"ok": True, "eq": eq_state, "state": app.full_state()})
+                return
+
+            if path == "/api/eq/preset":
+                preset_id = str(body.get("preset_id", "")).strip()
+                try:
+                    eq_state = app.eq.apply_preset(preset_id, target_sink=str(app.config.get("preferred_sink") or ""))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.bt.log_event("eq", f"Applied EQ preset: {preset_id}.")
+                self._send_json({"ok": True, "eq": eq_state, "state": app.full_state()})
+                return
+
+            if path == "/api/eq/preset/save":
+                name = str(body.get("name", "")).strip()
+                try:
+                    eq_state = app.eq.save_custom_preset(name)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.bt.log_event("eq", f"Saved custom EQ preset: {name}.")
+                self._send_json({"ok": True, "eq": eq_state, "state": app.full_state()})
+                return
+
+            if path == "/api/eq/preset/delete":
+                preset_id = str(body.get("preset_id", "")).strip()
+                eq_state = app.eq.delete_custom_preset(preset_id)
+                app.bt.log_event("eq", f"Deleted custom EQ preset: {preset_id}.")
+                self._send_json({"ok": True, "eq": eq_state, "state": app.full_state()})
+                return
+
+            if path == "/api/eq/import-apo":
+                apo_text = str(body.get("apo_text", ""))
+                try:
+                    eq_state = app.eq.import_apo(apo_text, target_sink=str(app.config.get("preferred_sink") or ""))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                app.bt.log_event("eq", "Imported AutoEQ / Equalizer APO parametric profile.", level="success")
+                self._send_json({"ok": True, "eq": eq_state, "state": app.full_state()})
                 return
 
             if path == "/api/demo/simulate-guest" and isinstance(app.bt, DemoBluetoothController):
@@ -444,8 +505,11 @@ def create_server(
     initial_pin = config.ensure_pin("1234" if (demo and not explicit_pin and not config.get("pin_hash")) else explicit_pin)
     bt = create_bluetooth_controller(config, demo=demo)
     audio = create_audio_controller(config, demo=demo)
+    eq = EqualizerEngine(config, demo=demo)
+    if eq.backend_mode == "pipewire":
+        eq.start_dsp(target_sink=str(config.get("preferred_sink") or ""))
     web_dir = Path(__file__).resolve().parent.parent / "web"
-    app = BouncerApp(config=config, bt=bt, audio=audio, web_dir=web_dir, demo=demo)
+    app = BouncerApp(config=config, bt=bt, audio=audio, eq=eq, web_dir=web_dir, demo=demo)
     bt.start_watchdog()
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
     httpd.daemon_threads = True

@@ -21,6 +21,10 @@ HiBy R4 (USB/BT) ───┘                         ▲
 - **Zero external Python dependencies** — uses only Python 3 standard library + native Linux `bluetoothctl`, `pactl` (PipeWire/PulseAudio), and optional `playerctl`.
 - **Host PIN Lock** — guests on your home Wi-Fi cannot unlock the console or bump you off.
 - **Automatic DAC & VIP Protection** — your **iFi GO blu** (even if connected over Bluetooth) and any **VIP** devices (your phone, **HiBy R4**, HP laptop) are never disconnected by **Bump All Guests** or **Host Lock**.
+- **Built-In PipeWire DSP Equalizer (Easy + Parametric PEQ)** — since the original iFi GO blu has no companion EQ app, BT Bouncer runs a real-time, zero-dependency PipeWire `filter-chain` biquad DSP right before your DAC:
+  - **Easy 10-Band Graphic EQ** (`31 Hz`–`16 kHz`) with quick `+Bass`, `-Sub`, and `+Air` tone nudges
+  - **Full 10-Band Parametric EQ (PEQ)** with draggable frequency-response curve, `PK`/`LSC`/`HSC`/`HP`/`LP`/`NO` filters, Frequency/Gain/Q controls, **Auto-Preamp** anti-clipping headroom, custom presets, and **AutoEQ / Equalizer APO** import & export
+  - **Instant A/B Bypass** (`EQ ON` / `BYPASSED`) plus curated presets (`iFi XBass+`, `KRK + Eris Room Tidy`, `Late Night`, `Vocal & Acoustic`, `Party Energy`)
 - **One-Tap `TAKE OVER SPEAKERS`**:
   1. Closes the guest pairing window
   2. Disconnects (and optionally blocks) all connected guest devices

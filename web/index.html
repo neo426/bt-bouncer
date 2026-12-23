@@ -84,7 +84,17 @@
       </div>
     </header>
 
-    <main class="console-grid">
+    <nav class="mode-nav" aria-label="Console Sections">
+      <button id="nav-bouncer-btn" type="button" class="nav-tab active" data-tab="bouncer">
+        Bouncer &amp; DAC
+      </button>
+      <button id="nav-eq-btn" type="button" class="nav-tab" data-tab="eq">
+        <span id="nav-eq-dot" class="led led-ok" aria-hidden="true"></span>
+        Parametric &amp; Easy EQ
+      </button>
+    </nav>
+
+    <main id="bouncer-view" class="console-grid">
       <!-- Primary Takeover Deck -->
       <section class="panel takeover-panel" aria-labelledby="takeover-heading">
         <div class="panel-header">
@@ -214,6 +224,95 @@
         <ul id="event-list" class="event-list"></ul>
       </section>
     </main>
+
+    <!-- DSP Equalizer View -->
+    <section id="eq-view" class="eq-shell" aria-label="DSP Equalizer" hidden>
+      <div class="panel eq-header-panel">
+        <div class="eq-topbar">
+          <div class="eq-mode-switch" role="tablist" aria-label="EQ Mode">
+            <button id="eq-mode-graphic" type="button" class="seg-btn active" role="tab">
+              Easy EQ (10-Band)
+            </button>
+            <button id="eq-mode-parametric" type="button" class="seg-btn" role="tab">
+              Parametric EQ (PEQ)
+            </button>
+          </div>
+
+          <div class="eq-status-actions">
+            <span id="eq-dsp-status" class="status-readout">PipeWire DSP</span>
+            <button id="eq-bypass-btn" type="button" class="btn btn-secondary eq-bypass-btn eq-active" aria-pressed="true">
+              EQ ON
+            </button>
+          </div>
+        </div>
+
+        <div class="eq-preset-row">
+          <div class="preset-select-wrap">
+            <label for="eq-preset-select" class="field-label">Preset</label>
+            <select id="eq-preset-select" class="select-input"></select>
+            <p id="eq-preset-desc" class="muted-text"></p>
+          </div>
+          <div class="preset-buttons">
+            <button id="eq-save-preset-btn" type="button" class="btn btn-secondary btn-xs">Save Preset</button>
+            <button id="eq-delete-preset-btn" type="button" class="btn btn-danger-outline btn-xs" hidden>Delete</button>
+            <button id="eq-reset-flat-btn" type="button" class="btn btn-subtle btn-xs">Flat</button>
+          </div>
+        </div>
+
+        <div class="eq-canvas-wrap">
+          <canvas id="eq-canvas" class="eq-canvas" aria-label="Frequency response curve"></canvas>
+          <p id="eq-canvas-hint" class="eq-canvas-hint">10-band Graphic EQ curve</p>
+        </div>
+
+        <div class="preamp-bar">
+          <div class="preamp-label-group">
+            <label for="eq-preamp-slider" class="field-label">Preamp Headroom</label>
+            <span id="eq-preamp-readout" class="mono-small copper-text">0.0 dB</span>
+          </div>
+          <input id="eq-preamp-slider" type="range" min="-12" max="6" step="0.1" value="0" class="volume-slider" />
+          <button id="eq-auto-preamp-btn" type="button" class="btn btn-secondary btn-xs">Auto Preamp</button>
+        </div>
+      </div>
+
+      <!-- Easy 10-Band Graphic EQ -->
+      <div id="eq-graphic-panel" class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Easy 10-Band Graphic EQ</h2>
+            <p class="muted-text">Slide bands to taste · Double-click any fader to snap to 0 dB</p>
+          </div>
+          <div class="quick-tone-btns">
+            <button id="eq-tone-warm" type="button" class="btn btn-subtle btn-xs">+Bass</button>
+            <button id="eq-tone-subcut" type="button" class="btn btn-subtle btn-xs">-Sub</button>
+            <button id="eq-tone-air" type="button" class="btn btn-subtle btn-xs">+Air</button>
+          </div>
+        </div>
+        <div id="eq-graphic-grid" class="fader-bank"></div>
+      </div>
+
+      <!-- Full 10-Band Parametric EQ -->
+      <div id="eq-parametric-panel" class="panel" hidden>
+        <div class="panel-header">
+          <div>
+            <h2>10-Band Parametric EQ (PEQ)</h2>
+            <p class="muted-text">Full biquad control (Frequency, Gain, Q, Filter Type) fed directly into PipeWire DSP</p>
+          </div>
+        </div>
+        <div id="eq-parametric-list" class="peq-list"></div>
+
+        <details class="apo-details">
+          <summary>AutoEQ / Equalizer APO Import &amp; Export</summary>
+          <div class="apo-body">
+            <p class="muted-text">Paste any Squiglink, AutoEQ, or Equalizer APO parametric profile below:</p>
+            <textarea id="eq-apo-textarea" class="apo-textarea" rows="7" spellcheck="false"></textarea>
+            <div class="apo-actions">
+              <button id="eq-apo-copy-btn" type="button" class="btn btn-subtle btn-xs">Copy APO Text</button>
+              <button id="eq-apo-import-btn" type="button" class="btn btn-primary btn-xs">Import &amp; Apply APO</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
   </div>
 
   <!-- Settings Modal -->
@@ -272,6 +371,7 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/eq.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

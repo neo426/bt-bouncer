@@ -41,6 +41,7 @@ def main() -> int:
     print("║                   BT BOUNCER — HI-FI HUB                  ║")
     print("╚════════════════════════════════════════════════════════════╝")
     print(f"  Mode       : {mode_label}")
+    print(f"  EQ DSP     : {app.eq.backend_mode} ({app.eq.get_state()['mode']} mode)")
     print(f"  Local URL  : http://127.0.0.1:{args.port}")
     print(f"  Wi-Fi URL  : http://{lan_ip}:{args.port}   (open on phone / HiBy R4 / laptop)")
     print(f"  Config     : {app.config.path}")
@@ -53,6 +54,7 @@ def main() -> int:
     def _handle_signal(_signum: int, _frame: object) -> None:
         print("\nShutting down BT Bouncer...")
         app.bt.stop_watchdog()
+        app.eq.stop_dsp()
         httpd.shutdown()
         sys.exit(0)
 
@@ -63,6 +65,7 @@ def main() -> int:
         httpd.serve_forever()
     finally:
         app.bt.stop_watchdog()
+        app.eq.stop_dsp()
         httpd.server_close()
     return 0
 

@@ -189,3 +189,8 @@ class ConfigStore:
             self._data["output_macs"] = sorted(outputs)
             self.save()
             return list(self._data["output_macs"])
+
+    def set_eq(self, eq_data: dict[str, Any]) -> None:
+        with self._lock:
+            self._data["eq"] = eq_data
+            self.save()

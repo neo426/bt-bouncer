@@ -12,7 +12,58 @@ from pathlib import Path
 
 from bouncer.bluetooth import DemoBluetoothController, classify_device_role
 from bouncer.config import ConfigStore
+from bouncer.eq import (
+    compute_recommended_preamp,
+    default_eq_state,
+    export_apo_text,
+    generate_pipewire_filter_conf,
+    parse_apo_text,
+)
 from bouncer.server import create_server
+
+
+class TestEqualizerDSP(unittest.TestCase):
+    def test_auto_preamp_and_pipewire_conf_generation(self) -> None:
+        eq = default_eq_state()
+        eq["mode"] = "graphic"
+        eq["graphic_gains"] = [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        rec = compute_recommended_preamp(eq)
+        self.assertLessEqual(rec, -6.0)
+        self.assertGreaterEqual(rec, -6.5)
+
+        conf = generate_pipewire_filter_conf(eq, target_sink="alsa_output.usb-iFi_GO_blu-00.analog-stereo")
+        self.assertIn("libpipewire-module-filter-chain", conf)
+        self.assertIn('node.name   = "bt_bouncer_eq_sink"', conf)
+        self.assertIn('target.object = "alsa_output.usb-iFi_GO_blu-00.analog-stereo"', conf)
+        self.assertIn("eq_band_10", conf)
+
+        # When disabled (bypassed), gains must serialize to 0.00
+        eq["enabled"] = False
+        bypass_conf = generate_pipewire_filter_conf(eq)
+        self.assertNotIn('"Gain" = 6.00', bypass_conf)
+
+    def test_apo_parse_and_export_roundtrip(self) -> None:
+        sample = (
+            "Preamp: -4.2 dB\n"
+            "Filter 1: ON LSC Fc 65 Hz Gain 4.0 dB Q 0.71\n"
+            "Filter 2: ON PK Fc 135 Hz Gain -2.5 dB Q 2.1\n"
+            "Filter 3: OFF HSC Fc 11000 Hz Gain 1.5 dB Q 0.71\n"
+        )
+        parsed = parse_apo_text(sample)
+        self.assertEqual(parsed["preamp"], -4.2)
+        self.assertEqual(len(parsed["parametric_bands"]), 10)
+        self.assertEqual(parsed["parametric_bands"][0]["type"], "lowshelf")
+        self.assertEqual(parsed["parametric_bands"][0]["freq"], 65.0)
+        self.assertEqual(parsed["parametric_bands"][1]["gain"], -2.5)
+        self.assertFalse(parsed["parametric_bands"][2]["enabled"])
+
+        eq = default_eq_state()
+        eq["mode"] = "parametric"
+        eq["preamp"] = parsed["preamp"]
+        eq["parametric_bands"] = parsed["parametric_bands"]
+        exported = export_apo_text(eq)
+        self.assertIn("Preamp: -4.2 dB", exported)
+        self.assertIn("Filter 1: ON LSC Fc 65.0 Hz Gain 4.0 dB Q 0.71", exported)
 
 
 class TestConfigAndRoles(unittest.TestCase):
@@ -162,6 +213,55 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         status, vol_res = self._req("/api/audio/volume", "POST", {"volume": 95}, token=token)
         self.assertEqual(status, 200)
         self.assertEqual(vol_res["volume"], 75)
+
+    def test_eq_endpoints_graphic_parametric_presets_and_apo(self) -> None:
+        # Unauthenticated EQ change must fail
+        status, _ = self._req("/api/eq", "POST", {"enabled": False})
+        self.assertEqual(status, 401)
+
+        token = self._login()
+
+        # Apply built-in iFi XBass+ preset
+        status, res = self._req("/api/eq/preset", "POST", {"preset_id": "ifi-xbass"}, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(res["eq"]["active_preset"], "ifi-xbass")
+        self.assertEqual(res["eq"]["mode"], "parametric")
+        self.assertEqual(res["eq"]["preamp"], -3.5)
+
+        # Switch to Easy 10-band Graphic EQ and boost 31 Hz with auto-preamp
+        status, res = self._req(
+            "/api/eq",
+            "POST",
+            {
+                "mode": "graphic",
+                "graphic_gains": [4.5, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.5],
+                "auto_preamp": True,
+            },
+            token=token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res["eq"]["mode"], "graphic")
+        self.assertLessEqual(res["eq"]["preamp"], -4.5)
+
+        # Save & delete a custom preset
+        status, saved = self._req("/api/eq/preset/save", "POST", {"name": "KRK Night Jam"}, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["eq"]["active_preset"], "user-krk-night-jam")
+        self.assertTrue(any(p["id"] == "user-krk-night-jam" for p in saved["eq"]["presets"]))
+
+        status, deleted = self._req(
+            "/api/eq/preset/delete", "POST", {"preset_id": "user-krk-night-jam"}, token=token
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(any(p["id"] == "user-krk-night-jam" for p in deleted["eq"]["presets"]))
+
+        # Import AutoEQ / APO text
+        apo = "Preamp: -3.0 dB\nFilter 1: ON PK Fc 125 Hz Gain -3.2 dB Q 2.0\n"
+        status, imp = self._req("/api/eq/import-apo", "POST", {"apo_text": apo}, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(imp["eq"]["mode"], "parametric")
+        self.assertEqual(imp["eq"]["parametric_bands"][0]["freq"], 125.0)
+        self.assertEqual(imp["eq"]["parametric_bands"][0]["gain"], -3.2)
 
 
 if __name__ == "__main__":
