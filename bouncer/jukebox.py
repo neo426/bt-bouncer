@@ -26,6 +26,7 @@ import threading
 import time
 import wave
 from collections import deque
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -478,7 +479,7 @@ class JukeboxManager:
 
     def _init_db(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self._db_path) as conn:
+        with closing(sqlite3.connect(self._db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS tracks (
@@ -493,7 +494,7 @@ class JukeboxManager:
             conn.commit()
 
     def _load_cached(self) -> None:
-        with self._lock, sqlite3.connect(self._db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self._db_path)) as conn:
             rows = conn.execute(
                 "SELECT track_id, path, title, artist, album, genre, duration_sec, sample_rate, "
                 "bit_depth, fmt, is_lossless, is_hires, has_art, mtime, size FROM tracks"
@@ -553,7 +554,7 @@ class JukeboxManager:
                 self._tracks.pop(tid, None)
 
             if new_tracks or updated or removed_ids:
-                with sqlite3.connect(self._db_path) as conn:
+                with closing(sqlite3.connect(self._db_path)) as conn:
                     for tid in removed_ids:
                         conn.execute("DELETE FROM tracks WHERE track_id = ?", (tid,))
                     for t in new_tracks + updated:
