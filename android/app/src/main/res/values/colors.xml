@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_base">#0F1115</color>
+    <color name="bg_panel">#181B21</color>
+    <color name="bg_inset">#12151A</color>
+    <color name="copper">#C88A52</color>
+    <color name="copper_bright">#E0A26A</color>
+    <color name="text_primary">#F2F4F8</color>
+    <color name="text_secondary">#9AA2B1</color>
+    <color name="ok_green">#3FB87A</color>
+    <color name="warn_amber">#EBA94D</color>
+    <color name="danger_red">#E05A5A</color>
+</resources>

@@ -326,4 +326,8 @@ def create_audio_controller(config: ConfigStore, demo: bool = False) -> BaseAudi
         # Verify PipeWire/PulseAudio daemon is actually reachable before claiming live mode
         if ctrl.status()["available"]:
             return ctrl
+    import sys
+    if sys.platform == "win32":
+        from .windows_support import WindowsAudioController
+        return WindowsAudioController(config)
     return DemoAudioController(config)

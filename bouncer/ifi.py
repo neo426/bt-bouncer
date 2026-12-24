@@ -177,6 +177,18 @@ def get_ifi_status(bt: BaseBluetoothController, demo: bool = False) -> dict[str,
         usb_info["led_guide"] = IFI_LED_GUIDE
         return usb_info
 
+    import sys
+    if sys.platform == "win32":
+        from .windows_support import detect_windows_ifi_dac
+        win_ifi = detect_windows_ifi_dac()
+        if win_ifi:
+            win_ifi["signal_chain"] = (
+                f"Windows PC (Equalizer APO DSP) → {win_ifi['connection'].upper()} → {win_ifi['device_name']} → 4.4mm Balanced → KRK 10s → PreSonus Eris"
+            )
+            win_ifi["button_guide"] = IFI_BUTTON_GUIDE
+            win_ifi["led_guide"] = IFI_LED_GUIDE
+            return win_ifi
+
     # Check if iFi GO blu is connected via Bluetooth
     for dev in bt.list_devices():
         if dev.connected and ("go blu" in dev.name.lower() or "ifi" in dev.name.lower() or dev.role == "output"):

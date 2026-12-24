@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP to local home Wi-Fi BT Bouncer hubs (e.g. 192.168.x.x:8765) -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

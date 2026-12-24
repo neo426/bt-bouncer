@@ -537,4 +537,8 @@ def create_bluetooth_controller(config: ConfigStore, demo: bool = False) -> Base
         return DemoBluetoothController(config)
     if shutil.which("bluetoothctl"):
         return BlueZController(config)
+    import sys
+    if sys.platform == "win32":
+        from .windows_support import WindowsBluetoothController
+        return WindowsBluetoothController(config)
     return DemoBluetoothController(config)

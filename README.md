@@ -86,6 +86,26 @@ The iFi GO blu (`LE-GO blu`) exposes a Qualcomm/CSR GAIA BLE service (`00001100-
 
 ---
 
+## Windows 10/11 Support
+
+- Run `.\scripts\setup-windows-hub.ps1` (in PowerShell as Administrator) to check Python/`ffmpeg`, open LAN firewall port `8765`, and link **Equalizer APO** (`C:\Program Files\EqualizerAPO\config\bt-bouncer-dsp.txt`).
+- Double-click **`launch-windows.bat`** to start the hub and open **iFi GO blu Studio** in a standalone desktop window.
+
+---
+
+## Standalone Mobile Apps (Android APK & iOS IPA)
+
+GitHub Actions automatically builds both native mobile apps on every push to `main` (**Actions → Build Desktop Tests, Android APK & iOS IPA → Artifacts**):
+
+- **Android (`android/` → `iFi-GO-blu-Studio-android.apk`):**
+  - Real **system-wide Android `DynamicsProcessing`** foreground DSP service (10-band EQ, Preamp, Digital XBass+, Loudness Contour, Subsonic Filter, Safety Limiter) across Spotify, Tidal, YouTube Music, and HiBy Music on Android 9+ (Pixel 10 Pro XL & HiBy R4).
+  - On-device **Master Quality & Fake FLAC Analyzer** (`MediaCodec` + Radix-2 FFT + thermal spectrogram).
+  - Built-in **BT Bouncer Wi-Fi Remote** tab + **iFi GO blu Guide**.
+- **iOS (`ios/` → `iFi-GO-blu-Studio-ios-unsigned.ipa`):**
+  - Built-in lossless FLAC/ALAC/WAV player powered by Apple **`AVAudioUnitEQ`** (10-band EQ + Digital XBass+/Loudness/Subsonic), on-device **`Accelerate/vDSP` Fake FLAC Analyzer**, and **BT Bouncer Wi-Fi Remote** (install via AltStore / SideStore / TrollStore; note that iOS sandboxes third-party apps from EQ'ing Spotify/Apple Music directly).
+
+---
+
 ## Preview / Demo Mode (No Bluetooth Hardware Needed)
 
 Test the full UI, Host Lock auto-bouncer, and DAC switching anywhere:

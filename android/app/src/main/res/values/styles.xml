@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.IfiGoBluStudio" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/copper</item>
+        <item name="colorOnPrimary">#16120E</item>
+        <item name="colorSurface">@color/bg_panel</item>
+        <item name="android:colorBackground">@color/bg_base</item>
+        <item name="android:statusBarColor">@color/bg_base</item>
+        <item name="android:navigationBarColor">@color/bg_base</item>
+    </style>
+</resources>

@@ -664,6 +664,10 @@ class EqualizerEngine:
         self._proc: subprocess.Popen[str] | None = None
         self._last_topology: tuple[str, ...] = ()
         self._conf_path = Path(self.config.path).parent / "eq-filter-chain.conf"
+        self._apo_dir: Path | None = None
+        if not demo:
+            from .windows_support import find_equalizer_apo_config_dir
+            self._apo_dir = find_equalizer_apo_config_dir()
         self._dsp_error: str = ""
         self._ensure_config_defaults()
 
@@ -673,6 +677,8 @@ class EqualizerEngine:
             return "demo"
         if self._pw_bin and self._pw_cli:
             return "pipewire"
+        if self._apo_dir is not None:
+            return "equalizer-apo"
         return "software-config"
 
     def _ensure_config_defaults(self) -> None:
@@ -709,6 +715,8 @@ class EqualizerEngine:
 
     def is_dsp_running(self) -> bool:
         if self.demo:
+            return bool((self.config.get("eq") or {}).get("enabled", True))
+        if self._apo_dir is not None:
             return bool((self.config.get("eq") or {}).get("enabled", True))
         return self._proc is not None and self._proc.poll() is None
 
@@ -863,7 +871,24 @@ class EqualizerEngine:
             return
 
         if self.demo or not self._pw_bin or not self._pw_cli:
-            self._dsp_error = ""
+            if not self.demo and self._apo_dir is not None:
+                from .windows_support import export_full_apo_config, sync_equalizer_apo_files
+
+                try:
+                    ll, lr, rr, rl = stereo_matrix_gains(eq.get("enhancements") or {}, bool(eq.get("enabled", True)))
+                    apo_content = export_full_apo_config(
+                        eq,
+                        active_filter_bands(eq),
+                        enhancement_biquads(eq.get("enhancements") or {}, bool(eq.get("enabled", True))),
+                        {"ll": ll, "lr": lr, "rr": rr, "rl": rl},
+                        TYPE_TO_APO,
+                    )
+                    sync_equalizer_apo_files(self._apo_dir, apo_content)
+                    self._dsp_error = ""
+                except OSError as exc:
+                    self._dsp_error = str(exc)
+            else:
+                self._dsp_error = ""
             return
 
         bands = active_filter_bands(eq)

@@ -451,6 +451,49 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(get_res["report"]["summary"]["battery_mv"], 3940)
 
+    def test_windows_equalizer_apo_backend_sync(self) -> None:
+        import os
+        from bouncer.config import ConfigStore
+        from bouncer.eq import EqualizerEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apo_dir = Path(tmp) / "apo"
+            apo_dir.mkdir()
+            cfg = ConfigStore(Path(tmp) / "config.json")
+            prev_env = os.environ.get("BT_BOUNCER_APO_DIR")
+            os.environ["BT_BOUNCER_APO_DIR"] = str(apo_dir)
+            try:
+                engine = EqualizerEngine(cfg, demo=False)
+                # Force non-PipeWire path to verify Windows Equalizer APO writer on any OS
+                engine._pw_bin = None
+                engine._pw_cli = None
+                self.assertEqual(engine.backend_mode, "equalizer-apo")
+                engine.update(
+                    {
+                        "enabled": True,
+                        "mode": "graphic",
+                        "preamp": -3.0,
+                        "graphic_gains": [3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.5],
+                        "enhancements": {"xbass_enabled": True, "xbass_db": 4.0, "xspace_enabled": True, "xspace_width": 1.3},
+                    }
+                )
+                dsp_txt = (apo_dir / "bt-bouncer-dsp.txt").read_text(encoding="utf-8")
+                self.assertIn("Preamp: -3.0 dB", dsp_txt)
+                self.assertIn("Copy: L=", dsp_txt)
+                self.assertIn("Fc 62.0 Hz Gain 4.00 dB", dsp_txt)
+                conf_txt = (apo_dir / "config.txt").read_text(encoding="utf-8")
+                self.assertIn("Include: bt-bouncer-dsp.txt", conf_txt)
+
+                # Bypass should write flat bypass comment
+                engine.update({"enabled": False})
+                bypass_txt = (apo_dir / "bt-bouncer-dsp.txt").read_text(encoding="utf-8")
+                self.assertIn("DSP Bypassed", bypass_txt)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("BT_BOUNCER_APO_DIR", None)
+                else:
+                    os.environ["BT_BOUNCER_APO_DIR"] = prev_env
+
 
 if __name__ == "__main__":
     unittest.main()
