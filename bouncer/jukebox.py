@@ -1,0 +1,1047 @@
+"""Integrated DoomBox TouchTunes Jukebox subsystem for BT Bouncer (Latverian Edition).
+
+Provides:
+- Auto-watching SQLite local lossless music library (`~/Music`, FLAC/ID3/WAV + cover art)
+- Strict fair round-robin turn hierarchy (default 2 songs/turn per guest)
+- Missing Song Request inbox with automatic matching & optional auto-queue when files land
+- Local lossless audio playback (`mpv` IPC / `ffplay` / demo clock) routed through
+  `bt_bouncer_eq_sink` PipeWire DSP -> iFi GO blu -> KRK 10s + PreSonus Eris
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from collections import deque
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import ConfigStore
+from .eq import EQ_SINK_NODE_NAME
+
+AUDIO_EXTENSIONS = {
+    ".flac", ".wav", ".aiff", ".aif", ".alac", ".m4a", ".mp3", ".ogg", ".opus", ".wv", ".aac",
+}
+LOSSLESS_EXTENSIONS = {".flac", ".wav", ".aiff", ".aif", ".alac", ".wv"}
+TRACK_PREFIX_RE = re.compile(r"^\s*\d{1,3}[\s._-]+")
+
+
+def default_jukebox_settings() -> dict[str, Any]:
+    return {
+        "jukebox_name": "Latveria TouchTunes Jukebox",
+        "host_name": "Host",
+        "music_dir": str(Path.home() / "Music"),
+        "songs_per_turn": 2,
+        "max_track_minutes": 12,
+        "block_duplicates": True,
+        "guest_queue_frozen": False,
+        "auto_queue_fulfilled": True,
+        "volume": 90,
+    }
+
+
+def _norm_user(name: str) -> str:
+    clean = re.sub(r"\s+", " ", (name or "").strip())[:28]
+    return clean or "Guest"
+
+
+def _match_tokens(text: str) -> set[str]:
+    stop = {"the", "a", "an", "by", "of", "and", "or", "in", "on", "to", "feat", "ft"}
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return {w for w in words if len(w) >= 2 and w not in stop}
+
+
+@dataclass
+class Track:
+    track_id: str
+    path: str
+    title: str
+    artist: str
+    album: str
+    genre: str
+    duration_sec: float
+    sample_rate: int
+    bit_depth: int
+    fmt: str
+    is_lossless: bool
+    is_hires: bool
+    has_art: bool
+    mtime: float
+    size: int
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["quality_badge"] = (
+            f"HI-RES {self.bit_depth}/{self.sample_rate // 1000}k"
+            if self.is_hires
+            else ("LOSSLESS" if self.is_lossless else self.fmt.upper())
+        )
+        return d
+
+
+@dataclass
+class QueueItem:
+    queue_id: str
+    track: dict[str, Any]
+    requester: str
+    is_host: bool
+    priority: bool
+    added_at: float
+    turn_slot: int = 1
+    round_num: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class MissingRequest:
+    request_id: str
+    requester: str
+    query: str
+    artist: str
+    title: str
+    status: str
+    matched_track_id: str | None
+    matched_label: str
+    created_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _parse_filename_fallback(path: Path) -> tuple[str, str, str]:
+    stem = TRACK_PREFIX_RE.sub("", path.stem).strip()
+    album = path.parent.name if path.parent.name.lower() not in ("music", "downloads", "audio", "") else "Single"
+    if " - " in stem:
+        parts = stem.split(" - ", 1)
+        return parts[0].strip() or "Unknown Artist", parts[1].strip() or stem, album
+    artist = path.parent.parent.name if path.parent.parent.name.lower() not in ("music", "home", "") else "Unknown Artist"
+    return artist, stem or path.name, album
+
+
+def _parse_flac_metadata(path: Path) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    try:
+        with path.open("rb") as f:
+            if f.read(4) != b"fLaC":
+                return meta
+            while True:
+                hdr = f.read(4)
+                if len(hdr) < 4:
+                    break
+                is_last = bool(hdr[0] & 0x80)
+                block_type = hdr[0] & 0x7F
+                length = int.from_bytes(hdr[1:4], "big")
+                if block_type == 0 and length >= 34:
+                    data = f.read(length)
+                    packed = int.from_bytes(data[10:18], "big")
+                    sr = (packed >> 44) & 0xFFFFF
+                    bps = ((packed >> 36) & 0x1F) + 1
+                    total_samples = packed & 0xFFFFFFFFF
+                    meta["sample_rate"] = sr
+                    meta["bit_depth"] = bps
+                    if sr > 0 and total_samples > 0:
+                        meta["duration_sec"] = round(total_samples / float(sr), 2)
+                elif block_type == 4 and length <= 2 * 1024 * 1024:
+                    data = f.read(length)
+                    pos = 0
+                    if len(data) >= 4:
+                        vlen = struct.unpack("<I", data[0:4])[0]
+                        pos = 4 + vlen
+                        if pos + 4 <= len(data):
+                            count = struct.unpack("<I", data[pos : pos + 4])[0]
+                            pos += 4
+                            for _ in range(min(count, 256)):
+                                if pos + 4 > len(data):
+                                    break
+                                clen = struct.unpack("<I", data[pos : pos + 4])[0]
+                                pos += 4
+                                comment = data[pos : pos + clen].decode("utf-8", errors="ignore")
+                                pos += clen
+                                if "=" in comment:
+                                    k, v = comment.split("=", 1)
+                                    kl = k.strip().lower()
+                                    if kl in ("title", "artist", "album", "genre") and v.strip():
+                                        meta.setdefault(kl, v.strip())
+                elif block_type == 6 and length <= 10 * 1024 * 1024:
+                    meta["has_art"] = True
+                    f.seek(length, os.SEEK_CUR)
+                else:
+                    f.seek(length, os.SEEK_CUR)
+                if is_last:
+                    break
+    except OSError:
+        pass
+    return meta
+
+
+def _extract_flac_art(path: Path) -> tuple[bytes, str] | None:
+    try:
+        with path.open("rb") as f:
+            if f.read(4) != b"fLaC":
+                return None
+            while True:
+                hdr = f.read(4)
+                if len(hdr) < 4:
+                    break
+                is_last = bool(hdr[0] & 0x80)
+                block_type = hdr[0] & 0x7F
+                length = int.from_bytes(hdr[1:4], "big")
+                if block_type == 6 and 32 <= length <= 8 * 1024 * 1024:
+                    data = f.read(length)
+                    pos = 4
+                    mime_len = int.from_bytes(data[pos : pos + 4], "big")
+                    pos += 4
+                    mime = data[pos : pos + mime_len].decode("ascii", errors="ignore") or "image/jpeg"
+                    pos += mime_len
+                    desc_len = int.from_bytes(data[pos : pos + 4], "big")
+                    pos += 4 + desc_len + 16
+                    img_len = int.from_bytes(data[pos : pos + 4], "big")
+                    pos += 4
+                    img = data[pos : pos + img_len]
+                    if img:
+                        return img, mime
+                else:
+                    f.seek(length, os.SEEK_CUR)
+                if is_last:
+                    break
+    except OSError:
+        return None
+    return None
+
+
+def _parse_id3v2_metadata(path: Path) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(10)
+            if len(hdr) < 10 or hdr[0:3] != b"ID3":
+                return meta
+            ver = hdr[3]
+            tag_size = (
+                ((hdr[6] & 0x7F) << 21) | ((hdr[7] & 0x7F) << 14) | ((hdr[8] & 0x7F) << 7) | (hdr[9] & 0x7F)
+            )
+            raw = f.read(min(tag_size, 512 * 1024))
+        pos = 0
+        frame_map = {"TIT2": "title", "TPE1": "artist", "TALB": "album", "TCON": "genre"}
+        while pos + 10 <= len(raw):
+            fid = raw[pos : pos + 4].decode("ascii", errors="ignore")
+            if not fid or fid[0] == "\x00":
+                break
+            if ver == 4:
+                fsize = (
+                    ((raw[pos + 4] & 0x7F) << 21) | ((raw[pos + 5] & 0x7F) << 14) | ((raw[pos + 6] & 0x7F) << 7) | (raw[pos + 7] & 0x7F)
+                )
+            else:
+                fsize = int.from_bytes(raw[pos + 4 : pos + 8], "big")
+            pos += 10
+            if fsize <= 0 or pos + fsize > len(raw):
+                break
+            body = raw[pos : pos + fsize]
+            pos += fsize
+            if fid in frame_map and body:
+                enc = body[0]
+                payload = body[1:]
+                codec = "latin-1" if enc == 0 else "utf-16" if enc == 1 else "utf-16-be" if enc == 2 else "utf-8"
+                txt = payload.decode(codec, errors="ignore").replace("\x00", "").strip()
+                if txt:
+                    meta[frame_map[fid]] = txt
+    except OSError:
+        pass
+    return meta
+
+
+def _probe_with_ffprobe(path: Path) -> dict[str, Any]:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return {}
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True, text=True, timeout=4.0, check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return {}
+        data = json.loads(proc.stdout)
+        fmt_info = data.get("format") or {}
+        tags = {str(k).lower(): str(v).strip() for k, v in (fmt_info.get("tags") or {}).items() if v}
+        audio_stream = next((s for s in data.get("streams") or [] if s.get("codec_type") == "audio"), {})
+        out: dict[str, Any] = {}
+        for k in ("title", "artist", "album", "genre"):
+            if tags.get(k):
+                out[k] = tags[k]
+        if fmt_info.get("duration"):
+            out["duration_sec"] = round(float(fmt_info["duration"]), 2)
+        if audio_stream.get("sample_rate"):
+            out["sample_rate"] = int(audio_stream["sample_rate"])
+        bits = audio_stream.get("bits_per_raw_sample") or audio_stream.get("bits_per_sample")
+        if bits and str(bits).isdigit() and int(bits) > 0:
+            out["bit_depth"] = int(bits)
+        return out
+    except (OSError, ValueError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        return {}
+
+
+def inspect_track_file(path: Path) -> Track:
+    st = path.stat()
+    ext = path.suffix.lower()
+    fallback_artist, fallback_title, fallback_album = _parse_filename_fallback(path)
+    meta: dict[str, Any] = {}
+    if ext == ".flac":
+        meta.update(_parse_flac_metadata(path))
+    elif ext == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wf:
+                sr = wf.getframerate()
+                meta["sample_rate"] = sr
+                meta["bit_depth"] = wf.getsampwidth() * 8
+                meta["duration_sec"] = round(wf.getnframes() / float(max(1, sr)), 2)
+        except (OSError, wave.Error):
+            pass
+    elif ext == ".mp3":
+        meta.update(_parse_id3v2_metadata(path))
+
+    if not meta.get("duration_sec") or not meta.get("title"):
+        for k, v in _probe_with_ffprobe(path).items():
+            meta.setdefault(k, v)
+
+    sr = int(meta.get("sample_rate") or 44100)
+    bit_depth = int(meta.get("bit_depth") or (16 if ext in LOSSLESS_EXTENSIONS else 0))
+    is_lossless = ext in LOSSLESS_EXTENSIONS
+    tid = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Track(
+        track_id=tid,
+        path=str(path.resolve()),
+        title=str(meta.get("title") or fallback_title),
+        artist=str(meta.get("artist") or fallback_artist),
+        album=str(meta.get("album") or fallback_album),
+        genre=str(meta.get("genre") or ""),
+        duration_sec=float(meta.get("duration_sec") or 0.0),
+        sample_rate=sr,
+        bit_depth=bit_depth,
+        fmt=ext.lstrip(".") or "audio",
+        is_lossless=is_lossless,
+        is_hires=is_lossless and (sr >= 88200 or bit_depth >= 24),
+        has_art=bool(meta.get("has_art", False)),
+        mtime=float(st.st_mtime),
+        size=int(st.st_size),
+    )
+
+
+def _demo_tracks() -> list[Track]:
+    raw = [
+        ("N.I.B.", "Black Sabbath", "Black Sabbath (Remastered)", "Rock", 367, 96000, 24, "flac"),
+        ("Paranoid", "Black Sabbath", "Paranoid", "Rock", 172, 96000, 24, "flac"),
+        ("Dreams", "Fleetwood Mac", "Rumours", "Classic Rock", 257, 96000, 24, "flac"),
+        ("The Chain", "Fleetwood Mac", "Rumours", "Classic Rock", 270, 96000, 24, "flac"),
+        ("Giorgio by Moroder", "Daft Punk", "Random Access Memories", "Electronic", 544, 88200, 24, "flac"),
+        ("Midnight City", "M83", "Hurry Up, We're Dreaming", "Synthwave", 243, 44100, 16, "flac"),
+        ("Teardrop", "Massive Attack", "Mezzanine", "Trip-Hop", 330, 96000, 24, "flac"),
+        ("Time", "Pink Floyd", "The Dark Side of the Moon", "Prog Rock", 413, 96000, 24, "flac"),
+        ("Pneuma", "Tool", "Fear Inoculum", "Metal", 713, 96000, 24, "flac"),
+        ("Aja", "Steely Dan", "Aja", "Jazz Rock", 479, 192000, 24, "flac"),
+        ("Nude", "Radiohead", "In Rainbows", "Alternative", 255, 44100, 16, "flac"),
+        ("Rapp Snitch Knishes", "MF DOOM", "MM..FOOD", "Hip-Hop", 172, 44100, 16, "flac"),
+    ]
+    out: list[Track] = []
+    for title, artist, album, genre, dur, sr, bits, fmt in raw:
+        tid = hashlib.sha1(f"latveria-demo:{artist}:{title}".encode("utf-8")).hexdigest()[:16]
+        out.append(
+            Track(
+                track_id=tid, path=f"demo://{tid}", title=title, artist=artist, album=album,
+                genre=genre, duration_sec=float(dur), sample_rate=sr, bit_depth=bits, fmt=fmt,
+                is_lossless=True, is_hires=(sr >= 88200 or bits >= 24), has_art=False, mtime=0.0, size=0,
+            )
+        )
+    return out
+
+
+class JukeboxManager:
+    """Unified Latverian Jukebox controller wired into BT Bouncer's ConfigStore & PipeWire DSP."""
+
+    def __init__(
+        self,
+        config: ConfigStore,
+        demo: bool = False,
+        use_eq_sink_fn: Callable[[], bool] | None = None,
+        log_fn: Callable[[str, str, str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.demo = demo
+        self._use_eq_sink_fn = use_eq_sink_fn
+        self._log_fn = log_fn
+        self._lock = threading.RLock()
+
+        # Library state
+        self._db_path = Path(config.path).parent / "jukebox-library.db"
+        self._tracks: dict[str, Track] = {}
+        self._last_scan_ts = 0.0
+
+        # Fair round-robin scheduler state
+        self._priority_queue: deque[QueueItem] = deque()
+        self._turn_order: list[str] = []
+        self._display_names: dict[str, str] = {}
+        self._buckets: dict[str, deque[QueueItem]] = {}
+        self._current_user_key: str | None = None
+        self._current_turn_played: int = 0
+        self._now_playing: QueueItem | None = None
+        self._history: deque[dict[str, Any]] = deque(maxlen=40)
+        self._missing_requests: list[MissingRequest] = []
+
+        # Player state
+        self._mpv_bin = None if demo else shutil.which("mpv")
+        self._ffplay_bin = None if demo else shutil.which("ffplay")
+        self._proc: subprocess.Popen[Any] | None = None
+        self._ipc_path = ""
+        self._paused = False
+        self._started_at = 0.0
+        self._elapsed_accum = 0.0
+        self._stop_event = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
+        self._player_thread: threading.Thread | None = None
+
+        self._ensure_settings()
+        self._init_db()
+        if demo:
+            for t in _demo_tracks():
+                self._tracks[t.track_id] = t
+            self._last_scan_ts = time.time()
+        else:
+            self._load_cached()
+
+    def _emit_log(self, kind: str, msg: str, level: str = "info") -> None:
+        if self._log_fn:
+            try:
+                self._log_fn(kind, msg, level)
+            except Exception:
+                pass
+
+    def _ensure_settings(self) -> dict[str, Any]:
+        raw = self.config.get("jukebox")
+        merged = default_jukebox_settings()
+        if isinstance(raw, dict):
+            merged.update(raw)
+        if not isinstance(raw, dict):
+            self.config.set_jukebox(merged)
+        return merged
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            merged = default_jukebox_settings()
+            raw = self.config.get("jukebox")
+            if isinstance(raw, dict):
+                merged.update(raw)
+            return merged
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            s = self.get_settings()
+            prev_dir = s["music_dir"]
+            if "jukebox_name" in patch and str(patch["jukebox_name"]).strip():
+                s["jukebox_name"] = str(patch["jukebox_name"]).strip()[:60]
+            if "host_name" in patch and str(patch["host_name"]).strip():
+                s["host_name"] = str(patch["host_name"]).strip()[:32]
+            if "music_dir" in patch and str(patch["music_dir"]).strip():
+                s["music_dir"] = str(Path(str(patch["music_dir"]).strip()).expanduser())
+            if "songs_per_turn" in patch:
+                s["songs_per_turn"] = max(1, min(5, int(patch["songs_per_turn"])))
+            if "max_track_minutes" in patch:
+                s["max_track_minutes"] = max(0, min(60, int(patch["max_track_minutes"])))
+            if "block_duplicates" in patch:
+                s["block_duplicates"] = bool(patch["block_duplicates"])
+            if "guest_queue_frozen" in patch:
+                s["guest_queue_frozen"] = bool(patch["guest_queue_frozen"])
+            if "auto_queue_fulfilled" in patch:
+                s["auto_queue_fulfilled"] = bool(patch["auto_queue_fulfilled"])
+            if "volume" in patch:
+                s["volume"] = max(0, min(100, int(patch["volume"])))
+                self._send_mpv_ipc(["set_property", "volume", s["volume"]])
+            self.config.set_jukebox(s)
+        if s["music_dir"] != prev_dir:
+            self.scan_library()
+        return s
+
+    def _init_db(self) -> None:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tracks (
+                    track_id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
+                    artist TEXT NOT NULL, album TEXT NOT NULL, genre TEXT NOT NULL,
+                    duration_sec REAL NOT NULL, sample_rate INTEGER NOT NULL, bit_depth INTEGER NOT NULL,
+                    fmt TEXT NOT NULL, is_lossless INTEGER NOT NULL, is_hires INTEGER NOT NULL,
+                    has_art INTEGER NOT NULL, mtime REAL NOT NULL, size INTEGER NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def _load_cached(self) -> None:
+        with self._lock, sqlite3.connect(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT track_id, path, title, artist, album, genre, duration_sec, sample_rate, "
+                "bit_depth, fmt, is_lossless, is_hires, has_art, mtime, size FROM tracks"
+            ).fetchall()
+            self._tracks = {}
+            for r in rows:
+                t = Track(
+                    track_id=r[0], path=r[1], title=r[2], artist=r[3], album=r[4], genre=r[5],
+                    duration_sec=float(r[6]), sample_rate=int(r[7]), bit_depth=int(r[8]), fmt=r[9],
+                    is_lossless=bool(r[10]), is_hires=bool(r[11]), has_art=bool(r[12]),
+                    mtime=float(r[13]), size=int(r[14]),
+                )
+                if Path(t.path).is_file():
+                    self._tracks[t.track_id] = t
+
+    def scan_library(self) -> dict[str, int]:
+        if self.demo:
+            self._last_scan_ts = time.time()
+            return {"total": len(self._tracks), "added": 0, "removed": 0}
+        music_dir = Path(self.get_settings()["music_dir"]).expanduser()
+        if not music_dir.exists():
+            self._last_scan_ts = time.time()
+            return {"total": len(self._tracks), "added": 0, "removed": 0}
+
+        discovered: dict[str, tuple[float, int]] = {}
+        for root, dirs, files in os.walk(music_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for fn in files:
+                if fn.startswith("."):
+                    continue
+                p = Path(root) / fn
+                if p.suffix.lower() not in AUDIO_EXTENSIONS:
+                    continue
+                try:
+                    st = p.stat()
+                    discovered[str(p.resolve())] = (float(st.st_mtime), int(st.st_size))
+                except OSError:
+                    continue
+
+        with self._lock:
+            by_path = {t.path: t for t in self._tracks.values()}
+            new_tracks: list[Track] = []
+            updated: list[Track] = []
+            for fpath, (mtime, size) in discovered.items():
+                ex = by_path.get(fpath)
+                if ex and abs(ex.mtime - mtime) < 0.01 and ex.size == size:
+                    continue
+                try:
+                    t = inspect_track_file(Path(fpath))
+                except OSError:
+                    continue
+                self._tracks[t.track_id] = t
+                (new_tracks if ex is None else updated).append(t)
+
+            removed_ids = [tid for tid, t in self._tracks.items() if t.path not in discovered]
+            for tid in removed_ids:
+                self._tracks.pop(tid, None)
+
+            if new_tracks or updated or removed_ids:
+                with sqlite3.connect(self._db_path) as conn:
+                    for tid in removed_ids:
+                        conn.execute("DELETE FROM tracks WHERE track_id = ?", (tid,))
+                    for t in new_tracks + updated:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO tracks (
+                                track_id, path, title, artist, album, genre, duration_sec,
+                                sample_rate, bit_depth, fmt, is_lossless, is_hires, has_art, mtime, size
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                t.track_id, t.path, t.title, t.artist, t.album, t.genre, t.duration_sec,
+                                t.sample_rate, t.bit_depth, t.fmt, int(t.is_lossless), int(t.is_hires),
+                                int(t.has_art), t.mtime, t.size,
+                            ),
+                        )
+                    conn.commit()
+            self._last_scan_ts = time.time()
+            total = len(self._tracks)
+
+        if new_tracks:
+            self._match_new_tracks(new_tracks)
+        return {"total": total, "added": len(new_tracks), "removed": len(removed_ids)}
+
+    def start(self) -> None:
+        self._stop_event.clear()
+        if not self.demo and not (self._watcher_thread and self._watcher_thread.is_alive()):
+            def _watch() -> None:
+                self.scan_library()
+                while not self._stop_event.wait(4.0):
+                    try:
+                        self.scan_library()
+                    except Exception:
+                        pass
+            self._watcher_thread = threading.Thread(target=_watch, name="bouncer-jukebox-watch", daemon=True)
+            self._watcher_thread.start()
+
+        if not (self._player_thread and self._player_thread.is_alive()):
+            def _play_loop() -> None:
+                while not self._stop_event.wait(0.4):
+                    try:
+                        self._tick_player()
+                    except Exception:
+                        pass
+            self._player_thread = threading.Thread(target=_play_loop, name="bouncer-jukebox-player", daemon=True)
+            self._player_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._kill_proc()
+        for th in (self._watcher_thread, self._player_thread):
+            if th and th.is_alive():
+                th.join(timeout=1.5)
+
+    def search(self, query: str = "", artist: str = "", limit: int = 80) -> dict[str, Any]:
+        q_tokens = [tok for tok in re.split(r"\s+", query.strip().lower()) if tok]
+        artist_l = artist.strip().lower()
+        with self._lock:
+            items = list(self._tracks.values())
+        scored: list[tuple[int, Track]] = []
+        counts: dict[str, int] = {}
+        for t in items:
+            counts[t.artist] = counts.get(t.artist, 0) + 1
+            if artist_l and t.artist.lower() != artist_l:
+                continue
+            if not q_tokens:
+                scored.append((0, t))
+                continue
+            hay = f"{t.title} {t.artist} {t.album} {t.genre} {Path(t.path).stem}".lower()
+            if all(tok in hay for tok in q_tokens):
+                sc = (-3 if t.title.lower().startswith(q_tokens[0]) else 0) + (
+                    -2 if t.artist.lower().startswith(q_tokens[0]) else 0
+                )
+                scored.append((sc, t))
+        scored.sort(key=lambda pair: (pair[0], pair[1].artist.lower(), pair[1].title.lower()))
+        artists = [{"artist": a, "count": c} for a, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
+        return {
+            "tracks": [t.to_dict() for _, t in scored[:limit]],
+            "artists": artists[:40],
+            "stats": self._library_stats(),
+        }
+
+    def get_cover_art(self, track_id: str) -> tuple[bytes, str] | None:
+        with self._lock:
+            t = self._tracks.get(track_id)
+        if not t or self.demo or not t.has_art:
+            return None
+        p = Path(t.path)
+        return _extract_flac_art(p) if p.suffix.lower() == ".flac" else None
+
+    def _is_dup(self, track_id: str) -> bool:
+        if self._now_playing and self._now_playing.track.get("track_id") == track_id:
+            return True
+        if any(i.track.get("track_id") == track_id for i in self._priority_queue):
+            return True
+        return any(i.track.get("track_id") == track_id for b in self._buckets.values() for i in b)
+
+    def enqueue(self, track_id: str, requester: str, is_host: bool = False, priority: bool = False) -> QueueItem:
+        s = self.get_settings()
+        if not is_host and s["guest_queue_frozen"]:
+            raise ValueError("Guest requests are currently paused by the Host.")
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if not track:
+                raise ValueError("Track not found in library.")
+            max_min = int(s["max_track_minutes"])
+            if not is_host and max_min > 0 and track.duration_sec > max_min * 60:
+                raise ValueError(f"Track exceeds the {max_min}-minute guest length limit.")
+            if not is_host and s["block_duplicates"] and self._is_dup(track.track_id):
+                raise ValueError(f"'{track.title}' is already playing or in the queue.")
+
+            clean_name = _norm_user(requester)
+            ukey = clean_name.lower()
+            item = QueueItem(
+                queue_id=secrets.token_hex(6),
+                track=track.to_dict(),
+                requester=clean_name,
+                is_host=is_host,
+                priority=bool(priority and is_host),
+                added_at=time.time(),
+            )
+            if item.priority:
+                self._priority_queue.append(item)
+                self._emit_log("jukebox", f"Host Doom Priority: {track.artist} — {track.title}", "warn")
+            else:
+                if ukey not in self._buckets:
+                    self._buckets[ukey] = deque()
+                if ukey not in self._turn_order:
+                    self._turn_order.append(ukey)
+                self._display_names[ukey] = clean_name
+                self._buckets[ukey].append(item)
+                self._emit_log("jukebox", f"{clean_name} queued {track.artist} — {track.title}", "info")
+
+        if self._now_playing is None:
+            nxt = self._pop_next()
+            if nxt:
+                self._start_item(nxt)
+        return item
+
+    def _pop_next(self) -> QueueItem | None:
+        with self._lock:
+            if self._now_playing:
+                self._history.appendleft(
+                    {
+                        "title": self._now_playing.track.get("title"),
+                        "artist": self._now_playing.track.get("artist"),
+                        "requester": self._now_playing.requester,
+                        "played_at": time.strftime("%H:%M:%S"),
+                    }
+                )
+            if self._priority_queue:
+                nxt = self._priority_queue.popleft()
+                nxt.turn_slot = 1
+                self._now_playing = nxt
+                return nxt
+
+            spt = max(1, min(5, int(self.get_settings()["songs_per_turn"])))
+            active = [u for u in self._turn_order if self._buckets.get(u)]
+            if not active:
+                self._now_playing = None
+                self._current_user_key = None
+                self._current_turn_played = 0
+                return None
+
+            if self._current_user_key in active and self._current_turn_played < spt:
+                chosen = self._current_user_key
+                self._current_turn_played += 1
+            else:
+                if self._current_user_key in self._turn_order:
+                    idx = self._turn_order.index(self._current_user_key)
+                    ordered = self._turn_order[idx + 1 :] + self._turn_order[: idx + 1]
+                    chosen = next((u for u in ordered if self._buckets.get(u)), active[0])
+                else:
+                    chosen = active[0]
+                self._current_user_key = chosen
+                self._current_turn_played = 1
+
+            nxt = self._buckets[chosen].popleft()
+            nxt.turn_slot = self._current_turn_played
+            self._now_playing = nxt
+            return nxt
+
+    def preview_queue(self) -> list[dict[str, Any]]:
+        with self._lock:
+            spt = max(1, min(5, int(self.get_settings()["songs_per_turn"])))
+            out: list[dict[str, Any]] = []
+            for item in self._priority_queue:
+                d = item.to_dict()
+                d["turn_slot"] = 0
+                out.append(d)
+
+            sim_buckets = {u: deque(q) for u, q in self._buckets.items() if q}
+            if not sim_buckets:
+                return out
+            sim_order = [u for u in self._turn_order if u in sim_buckets]
+            sim_cur = self._current_user_key
+            sim_played = self._current_turn_played
+
+            while any(sim_buckets.values()):
+                if sim_cur in sim_buckets and sim_buckets[sim_cur] and sim_played < spt:
+                    chosen = sim_cur
+                    sim_played += 1
+                else:
+                    if sim_cur in self._turn_order:
+                        idx = self._turn_order.index(sim_cur)
+                        ordered = self._turn_order[idx + 1 :] + self._turn_order[: idx + 1]
+                        chosen = next((u for u in ordered if sim_buckets.get(u)), None)
+                    else:
+                        chosen = next((u for u in sim_order if sim_buckets.get(u)), None)
+                    if not chosen:
+                        break
+                    sim_cur = chosen
+                    sim_played = 1
+                item = sim_buckets[chosen].popleft()
+                d = item.to_dict()
+                d["turn_slot"] = sim_played
+                out.append(d)
+            return out
+
+    def skip(self) -> QueueItem | None:
+        self._kill_proc()
+        nxt = self._pop_next()
+        if nxt:
+            self._start_item(nxt)
+            self._emit_log("jukebox", f"Skipped to {nxt.track.get('artist')} — {nxt.track.get('title')}.", "info")
+        return nxt
+
+    def toggle_pause(self) -> bool:
+        with self._lock:
+            if self._now_playing is None:
+                return False
+            if self._paused:
+                self._paused = False
+                self._started_at = time.time()
+                self._send_mpv_ipc(["set_property", "pause", False])
+            else:
+                self._elapsed_accum += max(0.0, time.time() - self._started_at)
+                self._paused = True
+                self._send_mpv_ipc(["set_property", "pause", True])
+            return self._paused
+
+    def veto(self, queue_id: str) -> bool:
+        with self._lock:
+            for q in (self._priority_queue, *self._buckets.values()):
+                for item in list(q):
+                    if item.queue_id == queue_id:
+                        q.remove(item)
+                        self._emit_log("jukebox", f"Host vetoed '{item.track.get('title')}'.", "warn")
+                        return True
+            return False
+
+    def promote(self, queue_id: str) -> bool:
+        with self._lock:
+            for q in self._buckets.values():
+                for item in list(q):
+                    if item.queue_id == queue_id:
+                        q.remove(item)
+                        item.priority = True
+                        self._priority_queue.appendleft(item)
+                        self._emit_log("jukebox", f"Promoted '{item.track.get('title')}' to Play Next.", "warn")
+                        return True
+            return False
+
+    def clear_guests(self) -> int:
+        removed = 0
+        with self._lock:
+            for u, q in list(self._buckets.items()):
+                kept = deque([i for i in q if i.is_host])
+                removed += len(q) - len(kept)
+                self._buckets[u] = kept
+        self._emit_log("jukebox", f"Cleared {removed} guest track(s) from jukebox queue.", "warn")
+        return removed
+
+    def submit_missing_request(self, requester: str, query: str, artist: str = "", title: str = "") -> MissingRequest:
+        clean_req = _norm_user(requester)
+        clean_q = query.strip()[:120]
+        if not clean_q and not title.strip():
+            raise ValueError("Please enter a song or artist name.")
+        if not clean_q:
+            clean_q = f"{artist.strip()} - {title.strip()}".strip(" -")
+        req = MissingRequest(
+            request_id=secrets.token_hex(5), requester=clean_req, query=clean_q,
+            artist=artist.strip()[:80], title=title.strip()[:80], status="pending",
+            matched_track_id=None, matched_label="", created_at=time.time(),
+        )
+        with self._lock:
+            self._missing_requests.insert(0, req)
+            self._missing_requests = self._missing_requests[:80]
+        self._emit_log("jukebox", f"{clean_req} requested missing track: {clean_q}", "warn")
+        return req
+
+    def dismiss_missing_request(self, request_id: str) -> bool:
+        with self._lock:
+            for r in self._missing_requests:
+                if r.request_id == request_id:
+                    r.status = "dismissed"
+                    return True
+            return False
+
+    def _match_new_tracks(self, new_tracks: list[Track]) -> None:
+        auto_q = bool(self.get_settings().get("auto_queue_fulfilled", True))
+        with self._lock:
+            for req in [r for r in self._missing_requests if r.status == "pending"]:
+                rtoks = _match_tokens(f"{req.artist} {req.title} {req.query}")
+                if not rtoks:
+                    continue
+                for tr in new_tracks:
+                    ttoks = _match_tokens(f"{tr.artist} {tr.title} {tr.album} {tr.path}")
+                    ov = rtoks & ttoks
+                    if len(ov) >= min(len(rtoks), 2) and (len(ov) / len(rtoks)) >= 0.65:
+                        req.matched_track_id = tr.track_id
+                        req.matched_label = f"{tr.artist} — {tr.title}"
+                        req.status = "ready"
+                        self._emit_log("jukebox", f"New file matched {req.requester}'s request: {req.matched_label}!", "success")
+                        if auto_q:
+                            try:
+                                self.enqueue(tr.track_id, requester=req.requester, is_host=False)
+                                req.status = "queued"
+                            except ValueError:
+                                pass
+                        break
+
+    def demo_drop_track(self, artist: str, title: str) -> Track:
+        tid = hashlib.sha1(f"demo-drop:{artist}:{title}:{time.time()}".encode("utf-8")).hexdigest()[:16]
+        t = Track(
+            track_id=tid, path=f"demo://{tid}", title=title.strip() or "New Track",
+            artist=artist.strip() or "Artist", album="Live Drop", genre="Added Live",
+            duration_sec=240.0, sample_rate=96000, bit_depth=24, fmt="flac",
+            is_lossless=True, is_hires=True, has_art=False, mtime=time.time(), size=40_000_000,
+        )
+        with self._lock:
+            self._tracks[t.track_id] = t
+        self._match_new_tracks([t])
+        return t
+
+    # Player helpers
+    def _kill_proc(self) -> None:
+        with self._lock:
+            proc, self._proc = self._proc, None
+            ipc, self._ipc_path = self._ipc_path, ""
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if ipc and os.path.exists(ipc):
+            try:
+                os.unlink(ipc)
+            except OSError:
+                pass
+
+    def _send_mpv_ipc(self, command: list[Any]) -> bool:
+        if not self._ipc_path or sys.platform == "win32" or not os.path.exists(self._ipc_path):
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.8)
+                s.connect(self._ipc_path)
+                s.sendall((json.dumps({"command": command}) + "\n").encode("utf-8"))
+            return True
+        except OSError:
+            return False
+
+    def _start_item(self, item: QueueItem) -> None:
+        self._kill_proc()
+        path = str(item.track.get("path", ""))
+        with self._lock:
+            self._paused = False
+            self._elapsed_accum = 0.0
+            self._started_at = time.time()
+        if self.demo or path.startswith("demo://"):
+            return
+
+        vol = int(self.get_settings().get("volume", 90))
+        if self._mpv_bin:
+            cmd = [self._mpv_bin, "--no-video", "--really-quiet", f"--volume={vol}"]
+            ipc_file = ""
+            if sys.platform != "win32":
+                ipc_file = os.path.join(tempfile.gettempdir(), f"bouncer-mpv-{os.getpid()}-{int(time.time()*1000)}.sock")
+                cmd.append(f"--input-ipc-server={ipc_file}")
+                if self._use_eq_sink_fn and self._use_eq_sink_fn():
+                    cmd.append(f"--audio-device=pipewire/{EQ_SINK_NODE_NAME}")
+            cmd.append(path)
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with self._lock:
+                    self._proc = proc
+                    self._ipc_path = ipc_file
+                return
+            except OSError:
+                pass
+
+        if self._ffplay_bin:
+            try:
+                proc = subprocess.Popen(
+                    [self._ffplay_bin, "-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", str(vol), path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                with self._lock:
+                    self._proc = proc
+            except OSError:
+                pass
+
+    def _tick_player(self) -> None:
+        if self._now_playing is None:
+            nxt = self._pop_next()
+            if nxt:
+                self._start_item(nxt)
+            return
+        with self._lock:
+            proc, paused = self._proc, self._paused
+        if proc is not None:
+            if proc.poll() is not None:
+                nxt = self._pop_next()
+                if nxt:
+                    self._start_item(nxt)
+                else:
+                    self._kill_proc()
+            return
+        if not paused:
+            dur = float(self._now_playing.track.get("duration_sec") or 180.0)
+            sim_dur = min(dur, 45.0) if self.demo else dur
+            if self._elapsed() >= sim_dur:
+                nxt = self._pop_next()
+                if nxt:
+                    self._start_item(nxt)
+
+    def _elapsed(self) -> float:
+        with self._lock:
+            if self._now_playing is None:
+                return 0.0
+            if self._paused:
+                return round(self._elapsed_accum, 1)
+            return round(self._elapsed_accum + max(0.0, time.time() - self._started_at), 1)
+
+    def _library_stats(self) -> dict[str, Any]:
+        with self._lock:
+            total = len(self._tracks)
+            hires = sum(1 for t in self._tracks.values() if t.is_hires)
+            lossless = sum(1 for t in self._tracks.values() if t.is_lossless)
+            artists = len({t.artist.lower() for t in self._tracks.values()})
+        return {
+            "music_dir": self.get_settings()["music_dir"],
+            "total_tracks": total,
+            "lossless_tracks": lossless,
+            "hires_tracks": hires,
+            "artists": artists,
+            "last_scan_ts": self._last_scan_ts,
+        }
+
+    def state(self, kiosk_url: str = "") -> dict[str, Any]:
+        with self._lock:
+            s = self.get_settings()
+            cur = self._now_playing
+            dur = float(cur.track.get("duration_sec") or 0.0) if cur else 0.0
+            elapsed = min(dur, self._elapsed()) if dur > 0 else self._elapsed()
+            participants = [
+                {
+                    "name": self._display_names.get(u, u),
+                    "queued_count": len(self._buckets.get(u) or []),
+                    "is_current_turn": u == self._current_user_key,
+                }
+                for u in self._turn_order
+                if (self._buckets.get(u) or u == self._current_user_key)
+            ]
+            return {
+                "kiosk_url": kiosk_url,
+                "demo": self.demo,
+                "settings": s,
+                "library": self._library_stats(),
+                "player": {
+                    "backend": "demo" if self.demo else ("mpv" if self._mpv_bin else ("ffplay" if self._ffplay_bin else "simulated")),
+                    "playing": bool(cur is not None and not self._paused),
+                    "paused": bool(cur is not None and self._paused),
+                    "elapsed_sec": elapsed,
+                    "duration_sec": dur,
+                    "volume": s["volume"],
+                    "routed_through_eq": bool(self._use_eq_sink_fn and self._use_eq_sink_fn()),
+                },
+                "now_playing": cur.to_dict() if cur else None,
+                "songs_per_turn": s["songs_per_turn"],
+                "participants": participants,
+                "queue": self.preview_queue(),
+                "history": list(self._history),
+                "missing_requests": [r.to_dict() for r in self._missing_requests if r.status != "dismissed"],
+                "pending_request_count": sum(1 for r in self._missing_requests if r.status == "pending"),
+            }

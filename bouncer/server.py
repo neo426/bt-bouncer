@@ -16,7 +16,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .analyzer import analyze_audio_file, generate_demo_analysis, scan_library_folder
 from .audio import BaseAudioController, create_audio_controller
@@ -25,6 +25,7 @@ from .config import ConfigStore
 from .eq import EQ_SINK_NODE_NAME, EqualizerEngine
 from .gaia import is_bleak_available, run_linux_ble_probe
 from .ifi import get_ifi_status
+from .jukebox import JukeboxManager
 
 SESSION_COOKIE = "bt_bouncer_session"
 SESSION_TTL_SEC = 60 * 60 * 24 * 7  # 7 days
@@ -51,14 +52,18 @@ class BouncerApp:
         bt: BaseBluetoothController,
         audio: BaseAudioController,
         eq: EqualizerEngine,
+        jukebox: JukeboxManager,
         web_dir: Path,
+        port: int = 8765,
         demo: bool = False,
     ) -> None:
         self.config = config
         self.bt = bt
         self.audio = audio
         self.eq = eq
+        self.jukebox = jukebox
         self.web_dir = web_dir
+        self.port = port
         self.demo = demo
         self.gaia_report: dict[str, Any] | None = None
         self._sessions: dict[str, float] = {}
@@ -160,6 +165,9 @@ class BouncerApp:
             "media_resumed": media_resumed,
         }
 
+    def kiosk_url(self) -> str:
+        return f"http://{get_lan_ip()}:{self.port}/jukebox"
+
     def full_state(self) -> dict[str, Any]:
         ifi_info = get_ifi_status(self.bt, demo=self.demo)
         ifi_info["bleak_available"] = is_bleak_available()
@@ -176,6 +184,7 @@ class BouncerApp:
             "audio": self.audio.status(),
             "eq": self.eq.get_state(),
             "ifi": ifi_info,
+            "jukebox": self.jukebox.state(kiosk_url=self.kiosk_url()),
             "analyzer": {
                 "ffmpeg_available": bool(shutil.which("ffmpeg")),
                 "default_folder": str(Path.home() / "Music"),
@@ -260,6 +269,38 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/jukebox" or path == "/jukebox/":
+                self._serve_static("jukebox.html")
+                return
+
+            if path == "/api/jukebox/state":
+                self._send_json(app.jukebox.state(kiosk_url=app.kiosk_url()))
+                return
+
+            if path == "/api/jukebox/library":
+                q = (qs.get("q") or [""])[0]
+                artist = (qs.get("artist") or [""])[0]
+                limit = max(1, min(300, int((qs.get("limit") or ["80"])[0])))
+                self._send_json(app.jukebox.search(query=q, artist=artist, limit=limit))
+                return
+
+            if path.startswith("/api/jukebox/art/"):
+                tid = path.rsplit("/", 1)[-1]
+                art = app.jukebox.get_cover_art(tid)
+                if not art:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.end_headers()
+                    return
+                img, mime = art
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(img)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(img)
+                return
 
             if path == "/api/auth/status":
                 self._send_json(
@@ -367,6 +408,33 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 app.revoke_session(self._extract_token())
                 cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
                 self._send_json({"ok": True}, extra_headers={"Set-Cookie": cookie})
+                return
+
+            # Sandboxed Guest TouchTunes Jukebox endpoints (no Host PIN required)
+            if path == "/api/jukebox/queue":
+                track_id = str(body.get("track_id", "")).strip()
+                requester = str(body.get("requester", "Guest")).strip()
+                is_host = self._is_authenticated()
+                priority = bool(body.get("priority", False)) and is_host
+                try:
+                    item = app.jukebox.enqueue(track_id, requester=requester, is_host=is_host, priority=priority)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "item": item.to_dict(), "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
+                return
+
+            if path == "/api/jukebox/request-missing":
+                requester = str(body.get("requester", "Guest")).strip()
+                query = str(body.get("query", "")).strip()
+                artist = str(body.get("artist", "")).strip()
+                title = str(body.get("title", "")).strip()
+                try:
+                    req = app.jukebox.submit_missing_request(requester, query, artist=artist, title=title)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "request": req.to_dict(), "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
                 return
 
             # All other POST endpoints require Host PIN authentication
@@ -616,6 +684,63 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"ok": True, "report": report, "state": app.full_state()})
                 return
 
+            if path == "/api/jukebox/host/party-mode":
+                # Latverian Party Mode: lock guests off Bluetooth + open TouchTunes Wi-Fi Jukebox!
+                takeover = app.host_takeover(engage_lock=True, connect_vip=False, resume_local=False)
+                app.jukebox.update_settings({"guest_queue_frozen": False})
+                app.bt.log_event(
+                    "jukebox",
+                    "LATVERIAN PARTY MODE engaged — Bluetooth locked for guests, TouchTunes Jukebox OPEN!",
+                    level="success",
+                )
+                self._send_json({"ok": True, "takeover": takeover, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/pause":
+                paused = app.jukebox.toggle_pause()
+                self._send_json({"ok": True, "paused": paused, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/skip":
+                app.jukebox.skip()
+                self._send_json({"ok": True, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/veto":
+                ok = app.jukebox.veto(str(body.get("queue_id", "")).strip())
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/promote":
+                ok = app.jukebox.promote(str(body.get("queue_id", "")).strip())
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/clear-guests":
+                removed = app.jukebox.clear_guests()
+                self._send_json({"ok": True, "removed": removed, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/rescan":
+                scan = app.jukebox.scan_library()
+                self._send_json({"ok": True, "scan": scan, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/settings":
+                updated = app.jukebox.update_settings(body)
+                self._send_json({"ok": True, "settings": updated, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/dismiss-request":
+                ok = app.jukebox.dismiss_missing_request(str(body.get("request_id", "")).strip())
+                self._send_json({"ok": ok, "state": app.full_state()})
+                return
+
+            if path == "/api/jukebox/host/demo-drop" and app.demo:
+                tr = app.jukebox.demo_drop_track(str(body.get("artist", "Artist")), str(body.get("title", "Track")))
+                self._send_json({"ok": True, "track": tr.to_dict(), "state": app.full_state()})
+                return
+
             if path == "/api/demo/simulate-guest" and isinstance(app.bt, DemoBluetoothController):
                 mac = str(body.get("mac", "DC:56:E7:44:2B:90"))
                 ok = app.bt.simulate_guest_hijack(mac)
@@ -643,9 +768,18 @@ def create_server(
     eq = EqualizerEngine(config, demo=demo)
     if eq.backend_mode == "pipewire":
         eq.start_dsp(target_sink=str(config.get("preferred_sink") or ""))
+    jukebox = JukeboxManager(
+        config=config,
+        demo=demo,
+        use_eq_sink_fn=lambda: eq.backend_mode == "pipewire" and eq.is_dsp_running(),
+        log_fn=bt.log_event,
+    )
     web_dir = Path(__file__).resolve().parent.parent / "web"
-    app = BouncerApp(config=config, bt=bt, audio=audio, eq=eq, web_dir=web_dir, demo=demo)
+    httpd = ThreadingHTTPServer((host, port), make_handler(app := BouncerApp(
+        config=config, bt=bt, audio=audio, eq=eq, jukebox=jukebox, web_dir=web_dir, port=port, demo=demo,
+    )))
+    app.port = httpd.server_address[1]
     bt.start_watchdog()
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    jukebox.start()
     httpd.daemon_threads = True
     return httpd, app, initial_pin

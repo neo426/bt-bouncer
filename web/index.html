@@ -85,9 +85,12 @@
       </div>
     </header>
 
-    <nav class="mode-nav four-tabs" aria-label="Console Sections">
+    <nav class="mode-nav five-tabs" aria-label="Console Sections">
       <button id="nav-bouncer-btn" type="button" class="nav-tab active" data-tab="bouncer">
         BT Bouncer
+      </button>
+      <button id="nav-jukebox-btn" type="button" class="nav-tab" data-tab="jukebox">
+        Jukebox <span id="nav-jb-badge" class="badge-dot" hidden>0</span>
       </button>
       <button id="nav-studio-btn" type="button" class="nav-tab" data-tab="studio">
         iFi GO blu &amp; FX
@@ -602,6 +605,109 @@
         </div>
       </div>
     </section>
+
+    <!-- Latverian TouchTunes Jukebox Host View -->
+    <section id="jukebox-view" class="eq-shell" aria-label="Latverian TouchTunes Jukebox Host Console" hidden>
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Latverian TouchTunes Jukebox</h2>
+            <p class="muted-text">Lock guests off Bluetooth while they queue 2 songs/turn over Wi-Fi through your PipeWire EQ → iFi GO blu</p>
+          </div>
+          <a id="jb-open-kiosk-btn" href="/jukebox" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">
+            Open Guest Kiosk ↗
+          </a>
+        </div>
+
+        <div class="jb-host-hero">
+          <div class="jb-host-main">
+            <button id="jb-party-mode-btn" type="button" class="btn btn-takeover" style="width:100%;margin-bottom:12px;">
+              <span class="btn-takeover-title">ENGAGE LATVERIAN PARTY MODE</span>
+              <span class="btn-takeover-sub">Bump &amp; Lock Guests off Bluetooth · Open Wi-Fi TouchTunes Jukebox</span>
+            </button>
+
+            <div class="jb-np-box">
+              <div id="jb-host-np-title" class="enh-title">Jukebox Idle</div>
+              <div id="jb-host-np-meta" class="muted-text">Loading library…</div>
+              <div class="gaia-actions" style="margin-top:10px;margin-bottom:0;">
+                <button id="jb-host-pause-btn" type="button" class="btn btn-secondary btn-xs">Pause ❚❚</button>
+                <button id="jb-host-skip-btn" type="button" class="btn btn-primary btn-xs">Skip Track ⏭</button>
+                <button id="jb-host-rescan-btn" type="button" class="btn btn-subtle btn-xs">Rescan ~/Music</button>
+                <button id="jb-host-clear-btn" type="button" class="btn btn-danger-outline btn-xs">Clear Guests</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="jb-qr-tile">
+            <div id="jb-host-qr" class="jb-qr-svg" aria-label="Guest Jukebox Wi-Fi QR Code"></div>
+            <div class="muted-text" style="text-align:center;">Guest Scan URL</div>
+            <div id="jb-host-kiosk-url" class="mono-small copper-text" style="text-align:center;word-break:break-all;">http://127.0.0.1:8765/jukebox</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Turn Rules &amp; Local Library</h2>
+            <p class="muted-text">Auto-watches your music folder every 4 seconds—newly dropped files match guest requests live</p>
+          </div>
+          <button id="jb-demo-drop-btn" type="button" class="btn btn-subtle btn-xs" hidden>Simulate Drop FLAC</button>
+        </div>
+
+        <div class="enh-grid">
+          <div class="enh-card">
+            <label for="jb-rule-spt" class="field-label">Songs per Guest Turn</label>
+            <select id="jb-rule-spt" class="select-input">
+              <option value="1">1 song / turn</option>
+              <option value="2" selected>2 songs / turn</option>
+              <option value="3">3 songs / turn</option>
+              <option value="4">4 songs / turn</option>
+              <option value="5">5 songs / turn</option>
+            </select>
+          </div>
+          <div class="enh-card">
+            <label for="jb-rule-dir" class="field-label">Music Library Folder</label>
+            <div style="display:flex;gap:6px;">
+              <input id="jb-rule-dir" type="text" placeholder="/home/neo/Music" />
+              <button id="jb-rule-save-btn" type="button" class="btn btn-primary btn-xs">Save</button>
+            </div>
+          </div>
+          <div class="enh-card">
+            <label class="checkbox-row">
+              <input id="jb-rule-frozen" type="checkbox" />
+              <span>Freeze Guest Queue Additions</span>
+            </label>
+          </div>
+          <div class="enh-card">
+            <label class="checkbox-row">
+              <input id="jb-rule-autoq" type="checkbox" checked />
+              <span>Auto-Queue Fulfilled Missing Requests</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Missing Song Requests Inbox</h2>
+            <p class="muted-text">Songs guests asked for that aren't in your library yet—drop the file in your folder to auto-fulfill</p>
+          </div>
+        </div>
+        <div id="jb-host-inbox" class="gaia-caps-list"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Upcoming Round-Robin Turn Queue</h2>
+            <p class="muted-text">Host override: promote any song to Play Next or Veto immediately</p>
+          </div>
+        </div>
+        <div id="jb-host-queue" class="gaia-caps-list"></div>
+      </div>
+    </section>
   </div>
 
   <!-- Settings Modal -->
@@ -660,9 +766,11 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/qrcode.js"></script>
   <script src="/eq.js"></script>
   <script src="/analyzer.js"></script>
   <script src="/gaia.js"></script>
+  <script src="/jukebox-host.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

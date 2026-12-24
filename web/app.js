@@ -26,10 +26,12 @@
     settingsOpenBtn: document.getElementById("settings-open-btn"),
     logoutBtn: document.getElementById("logout-btn"),
     navBouncerBtn: document.getElementById("nav-bouncer-btn"),
+    navJukeboxBtn: document.getElementById("nav-jukebox-btn"),
     navStudioBtn: document.getElementById("nav-studio-btn"),
     navEqBtn: document.getElementById("nav-eq-btn"),
     navAnalyzerBtn: document.getElementById("nav-analyzer-btn"),
     bouncerView: document.getElementById("bouncer-view"),
+    jukeboxView: document.getElementById("jukebox-view"),
     studioView: document.getElementById("studio-view"),
     eqView: document.getElementById("eq-view"),
     analyzerView: document.getElementById("analyzer-view"),
@@ -252,6 +254,9 @@
     }
     if (gaiaController) {
       gaiaController.render(data.ifi);
+    }
+    if (jukeboxHostController) {
+      jukeboxHostController.render(data.jukebox);
     }
 
     // LAN info & Activity feed
@@ -705,9 +710,19 @@
         })
       : null;
 
+  const jukeboxHostController =
+    typeof window.createJukeboxHostController === "function"
+      ? window.createJukeboxHostController({
+          api,
+          showToast,
+          onStateUpdate: render,
+        })
+      : null;
+
   function setActiveTab(tab) {
     const tabs = {
       bouncer: [els.navBouncerBtn, els.bouncerView],
+      jukebox: [els.navJukeboxBtn, els.jukeboxView],
       studio: [els.navStudioBtn, els.studioView],
       eq: [els.navEqBtn, els.eqView],
       analyzer: [els.navAnalyzerBtn, els.analyzerView],
@@ -725,6 +740,7 @@
   }
 
   els.navBouncerBtn.addEventListener("click", () => setActiveTab("bouncer"));
+  if (els.navJukeboxBtn) els.navJukeboxBtn.addEventListener("click", () => setActiveTab("jukebox"));
   els.navStudioBtn.addEventListener("click", () => setActiveTab("studio"));
   els.navEqBtn.addEventListener("click", () => setActiveTab("eq"));
   els.navAnalyzerBtn.addEventListener("click", () => setActiveTab("analyzer"));

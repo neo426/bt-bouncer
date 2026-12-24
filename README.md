@@ -31,6 +31,10 @@ HiBy R4 (USB/BT) ───┘                         ▲
   - Drag-and-drop **FLAC, WAV, AIFF, ALAC, MP3, M4A, or OGG** files—or batch-scan your `~/Music` folder on Linux (`install ffmpeg` for FLAC/MP3/ALAC decoding; WAV works natively)
   - Renders a **Spek-style FFT Spectrogram** + frequency band energy meters from 20 Hz to >22.5 kHz
   - Catches **fake FLACs** (128k MP3 @ ~16 kHz, 192k @ ~18.5 kHz, 320k @ ~20 kHz brickwall shelves), **fake Hi-Res** (44.1 kHz CD upsampled to 96 kHz), **zero-padded 16-bit-in-24-bit** containers, plus Dynamic Range & clipping stats
+- **Integrated Latverian TouchTunes Jukebox (`/jukebox`):**
+  - Guests open `http://<hub-ip>:8765/jukebox` (or scan the on-screen Wi-Fi QR code) with **no Host PIN needed**—sandboxed so they can only browse your local lossless library (`~/Music`), queue songs in a strict fair **2-songs-per-turn round-robin hierarchy**, or submit missing-song requests to your Host inbox.
+  - **Auto-watches `~/Music`** every 4 seconds so newly dropped tracks automatically fulfill pending guest requests and route straight through your PipeWire DSP (`bt_bouncer_eq_sink`) → **iFi GO blu**!
+  - One-tap **Engage Latverian Party Mode** bumps & locks guests off Bluetooth while keeping the Wi-Fi TouchTunes Jukebox wide open. *(Also available standalone without BT Bouncer at [`neo426/doombox`](https://github.com/neo426/doombox)!)*
 - **Standalone Linux Desktop App:**
   - Launch in a frameless native window with `./launch-app.sh` or add **iFi GO blu Studio** to your Linux app menu via `./scripts/install-desktop-app.sh`
 - **One-Tap `TAKE OVER SPEAKERS`**:

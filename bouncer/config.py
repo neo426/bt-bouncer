@@ -194,3 +194,8 @@ class ConfigStore:
         with self._lock:
             self._data["eq"] = eq_data
             self.save()
+
+    def set_jukebox(self, jb_data: dict[str, Any]) -> None:
+        with self._lock:
+            self._data["jukebox"] = jb_data
+            self.save()

@@ -205,6 +205,7 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self) -> None:
+        self.app.jukebox.stop()
         self.app.bt.stop_watchdog()
         self.httpd.shutdown()
         self.httpd.server_close()
@@ -493,6 +494,56 @@ class TestBouncerHTTPAPI(unittest.TestCase):
                     os.environ.pop("BT_BOUNCER_APO_DIR", None)
                 else:
                     os.environ["BT_BOUNCER_APO_DIR"] = prev_env
+
+    def test_latverian_jukebox_guest_kiosk_and_party_mode(self) -> None:
+        # Guest can search library & queue songs WITHOUT Host PIN
+        status, lib = self._req("/api/jukebox/library?limit=20")
+        self.assertEqual(status, 200)
+        tracks = lib["tracks"]
+        self.assertGreaterEqual(len(tracks), 6)
+
+        # Queue 3 for Rob, 2 for Sarah, 2 for Mike -> first plays immediately (Rob #1),
+        # remaining upcoming must interleave: Rob #2 -> Sarah #1 -> Sarah #2 -> Mike #1 -> Mike #2 -> Rob #3
+        for idx, user in [(0, "Rob"), (1, "Rob"), (2, "Rob"), (3, "Sarah"), (4, "Sarah"), (5, "Mike"), (6, "Mike")]:
+            st, _ = self._req("/api/jukebox/queue", "POST", {"track_id": tracks[idx]["track_id"], "requester": user})
+            self.assertEqual(st, 200)
+
+        st, jb = self._req("/api/jukebox/state")
+        self.assertEqual(st, 200)
+        self.assertEqual(jb["now_playing"]["requester"], "Rob")
+        upcoming_users = [i["requester"] for i in jb["queue"]]
+        self.assertEqual(upcoming_users, ["Rob", "Sarah", "Sarah", "Mike", "Mike", "Rob"])
+
+        # Guest cannot use Host skip or Party Mode (401 Unauthorized)
+        st, _ = self._req("/api/jukebox/host/skip", "POST", {})
+        self.assertEqual(st, 401)
+        st, _ = self._req("/api/jukebox/host/party-mode", "POST", {})
+        self.assertEqual(st, 401)
+
+        # Guest submits missing track request
+        st, req_res = self._req(
+            "/api/jukebox/request-missing",
+            "POST",
+            {"requester": "Sarah", "query": "Black Sabbath - War Pigs"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(req_res["request"]["status"], "pending")
+
+        # Host unlocks and engages Latverian Party Mode + demo drops requested file
+        token = self._login()
+        st, pm = self._req("/api/jukebox/host/party-mode", "POST", {}, token=token)
+        self.assertEqual(st, 200)
+        self.assertTrue(pm["state"]["settings"]["host_lock"])
+        self.assertFalse(pm["state"]["jukebox"]["settings"]["guest_queue_frozen"])
+
+        st, drop = self._req(
+            "/api/jukebox/host/demo-drop",
+            "POST",
+            {"artist": "Black Sabbath", "title": "War Pigs"},
+            token=token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(drop["state"]["jukebox"]["missing_requests"][0]["status"], "queued")
 
 
 if __name__ == "__main__":
