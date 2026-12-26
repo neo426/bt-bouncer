@@ -641,50 +641,100 @@ class JukeboxManager:
             if th and th.is_alive():
                 th.join(timeout=1.5)
 
-    def search(self, query: str = "", artist: str = "", limit: int = 80) -> dict[str, Any]:
+    def search(
+        self,
+        query: str = "",
+        artist: str = "",
+        album: str = "",
+        limit: int = 200,
+        hide_live: bool = True,
+    ) -> dict[str, Any]:
         q_tokens = [tok for tok in re.split(r"\s+", query.strip().lower()) if tok]
         artist_l = artist.strip().lower()
+        album_l = album.strip().lower()
         wants_live = any(tok in ("live", "unplugged", "concert", "bootleg") for tok in q_tokens)
+        filter_live = bool(hide_live and not wants_live)
+
         live_title_re = re.compile(
-            r"(?:[\(\[\-–]\s*(?:live|unplugged|in concert|mtv unplugged)\b|\blive\s+(?:at|from|in|on|\d{4})\b|\bin concert\b|\bunplugged\b|\bbootleg\b)",
+            r"(?:[\(\[\-–,]\s*(?:live|unplugged|in concert|mtv unplugged|acoustic live|live version|live recording|concert|bootleg)\b"
+            r"|\blive\s+(?:at|from|in|on|@|version|recording|session|sessions|performance|album|cd|disc|vol|shit|\d{4})\b"
+            r"|\b(?:unplugged|in concert|bootleg|on stage)\b)",
             re.IGNORECASE,
         )
-        live_album_re = re.compile(r"\b(?:live|unplugged|concert|bootleg)\b", re.IGNORECASE)
+        live_folder_re = re.compile(r"\b(?:live|unplugged|concert|bootleg)\b", re.IGNORECASE)
 
-        def _live_penalty(t: Track) -> int:
-            if wants_live:
-                return 0
-            if live_title_re.search(t.title) or live_title_re.search(Path(t.path).stem) or live_album_re.search(t.album):
-                return 12
-            return 0
+        def _is_live_track(t: Track) -> bool:
+            p = Path(t.path)
+            parent_text = " ".join(p.parts[-3:-1]) if len(p.parts) >= 3 else (p.parent.name if p.parent else "")
+            return bool(
+                live_title_re.search(t.title)
+                or live_title_re.search(p.stem)
+                or live_folder_re.search(t.album)
+                or live_folder_re.search(parent_text)
+            )
 
         with self._lock:
             items = list(self._tracks.values())
-        scored: list[tuple[int, Track]] = []
-        counts: dict[str, int] = {}
+
+        scored: list[tuple[int, int, str, str, str, Track]] = []
+        artist_counts: dict[str, int] = {}
+        album_counts: dict[str, int] = {}
+        hidden_live_count = 0
+
         for t in items:
-            counts[t.artist] = counts.get(t.artist, 0) + 1
+            is_live = _is_live_track(t)
+            if filter_live and is_live:
+                hidden_live_count += 1
+                continue
+            artist_counts[t.artist] = artist_counts.get(t.artist, 0) + 1
             if artist_l and t.artist.lower() != artist_l:
                 continue
-            lp = _live_penalty(t)
-            lossless_bonus = -1 if t.is_lossless else 0
-            if not q_tokens:
-                scored.append((lp + lossless_bonus, t))
+            if q_tokens:
+                hay = f"{t.title} {t.artist} {t.album} {t.genre} {Path(t.path).stem}".lower()
+                if not all(tok in hay for tok in q_tokens):
+                    continue
+            album_label = t.album or "Single / Loose"
+            album_counts[album_label] = album_counts.get(album_label, 0) + 1
+            if album_l and album_label.lower() != album_l:
                 continue
-            hay = f"{t.title} {t.artist} {t.album} {t.genre} {Path(t.path).stem}".lower()
-            if all(tok in hay for tok in q_tokens):
-                sc = (
-                    lp
-                    + lossless_bonus
-                    + (-4 if t.title.lower().startswith(q_tokens[0]) else 0)
+
+            lp = 12 if (is_live and not wants_live) else 0
+            lossless_bonus = -1 if t.is_lossless else 0
+            if q_tokens:
+                match_score = (
+                    (-4 if t.title.lower().startswith(q_tokens[0]) else 0)
                     + (-2 if t.artist.lower().startswith(q_tokens[0]) else 0)
+                    + (-2 if album_label.lower().startswith(q_tokens[0]) else 0)
                 )
-                scored.append((sc, t))
-        scored.sort(key=lambda pair: (pair[0], pair[1].artist.lower(), pair[1].title.lower()))
-        artists = [{"artist": a, "count": c} for a, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
+            else:
+                match_score = 0
+            # Keep tracks within the same album together in filename/track order
+            scored.append(
+                (
+                    lp + match_score,
+                    lossless_bonus,
+                    t.artist.lower(),
+                    album_label.lower(),
+                    Path(t.path).name.lower(),
+                    t,
+                )
+            )
+
+        scored.sort(key=lambda row: row[:5])
+        artists = [
+            {"artist": a, "count": c}
+            for a, c in sorted(artist_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        ]
+        albums = [
+            {"album": al, "count": c}
+            for al, c in sorted(album_counts.items(), key=lambda kv: (kv[0].lower(), -kv[1]))
+        ]
         return {
-            "tracks": [t.to_dict() for _, t in scored[:limit]],
-            "artists": artists[:40],
+            "tracks": [row[5].to_dict() for row in scored[:limit]],
+            "total_matches": len(scored),
+            "hidden_live_count": hidden_live_count,
+            "artists": artists[:120],
+            "albums": albums[:120],
             "stats": self._library_stats(),
         }
 

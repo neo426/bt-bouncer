@@ -11,7 +11,22 @@
     ["#fdd663", "rgba(253, 214, 99, 0.16)"],
   ];
 
-  const state = { data: null, tracks: [], artists: [], selectedArtist: "", query: "", lastQrUrl: "", toastTimer: null, searchTimer: null };
+  const state = {
+    data: null,
+    tracks: [],
+    totalMatches: 0,
+    hiddenLiveCount: 0,
+    artists: [],
+    albums: [],
+    selectedArtist: "",
+    selectedAlbum: "",
+    query: "",
+    hideLive: true,
+    limit: 250,
+    lastQrUrl: "",
+    toastTimer: null,
+    searchTimer: null,
+  };
 
   const els = {
     title: document.getElementById("jukebox-title"),
@@ -33,6 +48,9 @@
     searchInput: document.getElementById("search-input"),
     clearSearchBtn: document.getElementById("clear-search-btn"),
     artistChips: document.getElementById("artist-chips"),
+    albumChips: document.getElementById("album-chips"),
+    hideLiveToggle: document.getElementById("hide-live-toggle"),
+    showAllBtn: document.getElementById("show-all-btn"),
     catalogCount: document.getElementById("catalog-count"),
     frozenBanner: document.getElementById("frozen-banner"),
     trackList: document.getElementById("track-list"),
@@ -85,11 +103,17 @@
     const p = new URLSearchParams();
     if (state.query) p.set("q", state.query);
     if (state.selectedArtist) p.set("artist", state.selectedArtist);
-    p.set("limit", "100");
+    if (state.selectedAlbum) p.set("album", state.selectedAlbum);
+    p.set("hide_live", state.hideLive ? "1" : "0");
+    p.set("limit", String(state.limit));
     const res = await api(`/api/jukebox/library?${p.toString()}`);
     state.tracks = res.tracks || [];
+    state.totalMatches = res.total_matches ?? state.tracks.length;
+    state.hiddenLiveCount = res.hidden_live_count || 0;
     state.artists = res.artists || [];
+    state.albums = res.albums || [];
     renderArtists();
+    renderAlbums();
     renderCatalog();
   }
 
@@ -191,14 +215,36 @@
 
   function renderArtists() {
     const chips = [`<button type="button" class="chip ${!state.selectedArtist ? "active" : ""}" data-artist="">All Artists</button>`];
-    for (const a of state.artists.slice(0, 24)) {
+    for (const a of state.artists.slice(0, 60)) {
       chips.push(`<button type="button" class="chip ${state.selectedArtist === a.artist ? "active" : ""}" data-artist="${esc(a.artist)}">${esc(a.artist)} (${a.count})</button>`);
     }
     els.artistChips.innerHTML = chips.join("");
   }
 
+  function renderAlbums() {
+    if (!els.albumChips) return;
+    const showAlbums = Boolean(state.selectedArtist || state.query.trim()) && state.albums.length > 1;
+    els.albumChips.hidden = !showAlbums;
+    if (!showAlbums) return;
+    const chips = [`<button type="button" class="chip ${!state.selectedAlbum ? "active" : ""}" data-album="">All Albums (${state.albums.length})</button>`];
+    for (const al of state.albums.slice(0, 60)) {
+      chips.push(`<button type="button" class="chip ${state.selectedAlbum === al.album ? "active" : ""}" data-album="${esc(al.album)}">${esc(al.album)} (${al.count})</button>`);
+    }
+    els.albumChips.innerHTML = chips.join("");
+  }
+
   function renderCatalog() {
-    els.catalogCount.textContent = `${state.tracks.length} track${state.tracks.length === 1 ? "" : "s"} shown`;
+    const shown = state.tracks.length;
+    const total = state.totalMatches || shown;
+    const liveNote = state.hideLive && state.hiddenLiveCount > 0 ? ` · ${state.hiddenLiveCount} live hidden` : "";
+    els.catalogCount.textContent =
+      total > shown
+        ? `Showing ${shown} of ${total} tracks${liveNote}`
+        : `${shown} track${shown === 1 ? "" : "s"}${liveNote}`;
+    if (els.showAllBtn) {
+      els.showAllBtn.hidden = total <= shown;
+      els.showAllBtn.textContent = `Show All ${total} Matching Tracks`;
+    }
     els.trackList.innerHTML = state.tracks.length
       ? state.tracks
           .map(
@@ -216,7 +262,7 @@
             </div>`
           )
           .join("")
-      : `<div class="muted" style="padding:18px 6px;">No matching songs in the library yet.</div>`;
+      : `<div class="muted" style="padding:18px 6px;">No matching studio songs in the library yet.</div>`;
 
     const q = state.query.trim();
     els.missingCard.hidden = q.length < 2;
@@ -225,14 +271,30 @@
 
   els.guestNameInput.value = localStorage.getItem("doombox_guest_name") || "";
   els.guestNameInput.addEventListener("input", () => localStorage.setItem("doombox_guest_name", els.guestNameInput.value.trim()));
+  if (els.hideLiveToggle) {
+    const saved = localStorage.getItem("doombox_hide_live");
+    state.hideLive = saved === null ? true : saved === "1";
+    els.hideLiveToggle.checked = state.hideLive;
+    els.hideLiveToggle.addEventListener("change", () => {
+      state.hideLive = els.hideLiveToggle.checked;
+      localStorage.setItem("doombox_hide_live", state.hideLive ? "1" : "0");
+      state.selectedAlbum = "";
+      state.limit = 250;
+      refreshLibrary().catch(() => {});
+    });
+  }
   els.searchInput.addEventListener("input", () => {
     state.query = els.searchInput.value;
+    state.selectedAlbum = "";
+    state.limit = 250;
     els.clearSearchBtn.hidden = !state.query;
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(() => refreshLibrary().catch(() => {}), 140);
   });
   els.clearSearchBtn.addEventListener("click", () => {
     state.query = "";
+    state.selectedAlbum = "";
+    state.limit = 250;
     els.searchInput.value = "";
     els.clearSearchBtn.hidden = true;
     refreshLibrary().catch(() => {});
@@ -241,8 +303,25 @@
     const chip = e.target.closest(".chip");
     if (!chip) return;
     state.selectedArtist = chip.dataset.artist || "";
+    state.selectedAlbum = "";
+    state.limit = 500;
     refreshLibrary().catch(() => {});
   });
+  if (els.albumChips) {
+    els.albumChips.addEventListener("click", (e) => {
+      const chip = e.target.closest(".chip");
+      if (!chip) return;
+      state.selectedAlbum = chip.dataset.album || "";
+      state.limit = 500;
+      refreshLibrary().catch(() => {});
+    });
+  }
+  if (els.showAllBtn) {
+    els.showAllBtn.addEventListener("click", () => {
+      state.limit = Math.min(2000, Math.max(state.totalMatches, 1000));
+      refreshLibrary().catch(() => {});
+    });
+  }
   els.trackList.addEventListener("click", async (e) => {
     const btn = e.target.closest(".queue-add-btn");
     if (!btn) return;

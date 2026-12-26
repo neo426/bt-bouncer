@@ -76,6 +76,7 @@
         </div>
       </div>
       <div id="artist-chips" class="artist-chips"></div>
+      <div id="album-chips" class="artist-chips" hidden></div>
     </section>
 
     <main class="floor-grid">
@@ -85,10 +86,17 @@
             <h2>Library Catalog</h2>
             <p id="catalog-count" class="muted">0 tracks shown</p>
           </div>
-          <span id="frozen-banner" class="pill danger-pill" hidden>Guest Queue Paused by Host</span>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label class="pill" style="cursor:pointer;display:inline-flex;align-items:center;gap:6px;user-select:none;">
+              <input id="hide-live-toggle" type="checkbox" checked style="accent-color:#e3a76d;" />
+              <span>Hide Live</span>
+            </label>
+            <span id="frozen-banner" class="pill danger-pill" hidden>Guest Queue Paused by Host</span>
+          </div>
         </div>
 
         <div id="track-list" class="track-list"></div>
+        <button id="show-all-btn" type="button" class="btn btn-subtle" style="width:100%;margin-top:8px;" hidden>Show All Tracks</button>
 
         <div id="missing-card" class="missing-card" hidden>
           <div>

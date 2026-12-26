@@ -282,8 +282,13 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
             if path == "/api/jukebox/library":
                 q = (qs.get("q") or [""])[0]
                 artist = (qs.get("artist") or [""])[0]
-                limit = max(1, min(300, int((qs.get("limit") or ["80"])[0])))
-                self._send_json(app.jukebox.search(query=q, artist=artist, limit=limit))
+                album = (qs.get("album") or [""])[0]
+                hide_live_raw = (qs.get("hide_live") or ["1"])[0].strip().lower()
+                hide_live = hide_live_raw not in ("0", "false", "no", "off")
+                limit = max(1, min(2000, int((qs.get("limit") or ["250"])[0])))
+                self._send_json(
+                    app.jukebox.search(query=q, artist=artist, album=album, limit=limit, hide_live=hide_live)
+                )
                 return
 
             if path.startswith("/api/jukebox/art/"):
