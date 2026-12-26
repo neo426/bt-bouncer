@@ -13,6 +13,7 @@
 
   const state = {
     data: null,
+    isHost: false,
     tracks: [],
     totalMatches: 0,
     hiddenLiveCount: 0,
@@ -32,6 +33,11 @@
     title: document.getElementById("jukebox-title"),
     subtitle: document.getElementById("library-subtitle"),
     turnRulePill: document.getElementById("turn-rule-pill"),
+    hostUnlockBtn: document.getElementById("host-unlock-btn"),
+    rescanBtn: document.getElementById("kiosk-rescan-btn"),
+    npHostControls: document.getElementById("np-host-controls"),
+    pauseBtn: document.getElementById("kiosk-pause-btn"),
+    ejectBtn: document.getElementById("kiosk-eject-btn"),
     npArtFallback: document.getElementById("np-art-fallback"),
     npArtImg: document.getElementById("np-art-img"),
     npStatusPill: document.getElementById("np-status-pill"),
@@ -105,7 +111,8 @@
     if (state.selectedArtist) p.set("artist", state.selectedArtist);
     if (state.selectedAlbum) p.set("album", state.selectedAlbum);
     p.set("hide_live", state.hideLive ? "1" : "0");
-    p.set("limit", String(state.limit));
+    const uncapped = Boolean(state.query.trim() || state.selectedArtist || state.selectedAlbum || state.limit === 0);
+    p.set("limit", uncapped ? "0" : String(state.limit));
     const res = await api(`/api/jukebox/library?${p.toString()}`);
     state.tracks = res.tracks || [];
     state.totalMatches = res.total_matches ?? state.tracks.length;
@@ -171,6 +178,19 @@
       els.npArtFallback.textContent = "DB";
     }
 
+    if (els.hostUnlockBtn) {
+      els.hostUnlockBtn.textContent = state.isHost ? "🔓 Host Mode (Lock)" : "🔒 Host Controls";
+    }
+    if (els.rescanBtn) {
+      els.rescanBtn.hidden = !state.isHost;
+    }
+    if (els.npHostControls) {
+      els.npHostControls.hidden = !(state.isHost && np && np.track);
+    }
+    if (els.pauseBtn) {
+      els.pauseBtn.textContent = pl.paused ? "▶ Resume" : "❚❚ Pause";
+    }
+
     const dur = pl.duration_sec || 0;
     const elapsed = pl.elapsed_sec || 0;
     els.npProgressFill.style.width = `${dur > 0 ? Math.min(100, (elapsed / dur) * 100).toFixed(1) : 0}%`;
@@ -192,6 +212,12 @@
           .map((item, idx) => {
             const [fg, bg] = userColor(item.requester);
             const tag = item.priority ? `⚡ Host Priority` : `${item.requester} · Turn ${item.turn_slot}/${jb.songs_per_turn || 2}`;
+            const hostBtns = state.isHost
+              ? `<div style="display:flex;gap:4px;margin-left:auto;align-items:center;flex-shrink:0;">
+                   ${!item.priority ? `<button type="button" class="btn btn-subtle btn-xs q-promo-btn" data-qid="${esc(item.queue_id)}" title="Play Next">⚡</button>` : ""}
+                   <button type="button" class="btn btn-subtle btn-xs q-del-btn" data-qid="${esc(item.queue_id)}" title="Remove from queue" style="color:#f28b82;border-color:rgba(242,139,130,0.4);">✕</button>
+                 </div>`
+              : "";
             return `
               <div class="queue-row ${item.priority ? "priority-row" : ""}">
                 <div class="queue-pos">${idx + 1}</div>
@@ -200,6 +226,7 @@
                   <div class="muted">${esc(item.track.artist)} · ${fmtTime(item.track.duration_sec)}</div>
                   <span class="queue-user-tag" style="color:${fg};background:${bg}">${esc(tag)}</span>
                 </div>
+                ${hostBtns}
               </div>`;
           })
           .join("")
@@ -318,7 +345,7 @@
   }
   if (els.showAllBtn) {
     els.showAllBtn.addEventListener("click", () => {
-      state.limit = Math.min(2000, Math.max(state.totalMatches, 1000));
+      state.limit = 0;
       refreshLibrary().catch(() => {});
     });
   }
@@ -353,6 +380,88 @@
     }
   });
 
-  refreshState().then(refreshLibrary).catch((err) => showToast(err.message));
+  if (els.hostUnlockBtn) {
+    els.hostUnlockBtn.addEventListener("click", async () => {
+      if (state.isHost) {
+        await api("/api/auth/logout", { method: "POST", body: "{}" }).catch(() => {});
+        state.isHost = false;
+        if (state.data) renderState(state.data);
+        showToast("Host controls locked (Guest Kiosk mode)");
+        return;
+      }
+      const pin = window.prompt("Enter Host PIN to unlock Eject, Delete & Rescan:");
+      if (!pin) return;
+      try {
+        await api("/api/auth/login", { method: "POST", body: JSON.stringify({ pin: pin.trim() }) });
+        state.isHost = true;
+        await refreshState();
+        showToast("Host controls unlocked — Eject, Delete & Rescan ready!");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+  if (els.rescanBtn) {
+    els.rescanBtn.addEventListener("click", async () => {
+      els.rescanBtn.disabled = true;
+      els.rescanBtn.textContent = "Scanning…";
+      try {
+        const res = await api("/api/jukebox/host/rescan", { method: "POST", body: "{}" });
+        if (res.state?.jukebox) renderState(res.state.jukebox);
+        await refreshLibrary();
+        showToast(`Rescanned ~/Music: ${res.scan?.total || 0} tracks (+${res.scan?.added || 0} new)`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        els.rescanBtn.disabled = false;
+        els.rescanBtn.textContent = "↻ Rescan Music";
+      }
+    });
+  }
+  if (els.pauseBtn) {
+    els.pauseBtn.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/jukebox/host/pause", { method: "POST", body: "{}" });
+        if (res.state?.jukebox) renderState(res.state.jukebox);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+  if (els.ejectBtn) {
+    els.ejectBtn.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/jukebox/host/skip", { method: "POST", body: "{}" });
+        if (res.state?.jukebox) renderState(res.state.jukebox);
+        showToast("Track ejected");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+  els.queueList.addEventListener("click", async (e) => {
+    const del = e.target.closest(".q-del-btn");
+    const promo = e.target.closest(".q-promo-btn");
+    try {
+      if (del) {
+        const res = await api("/api/jukebox/host/veto", { method: "POST", body: JSON.stringify({ queue_id: del.dataset.qid }) });
+        if (res.state?.jukebox) renderState(res.state.jukebox);
+        showToast("Removed from queue");
+      } else if (promo) {
+        const res = await api("/api/jukebox/host/promote", { method: "POST", body: JSON.stringify({ queue_id: promo.dataset.qid }) });
+        if (res.state?.jukebox) renderState(res.state.jukebox);
+        showToast("Promoted to Play Next");
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  api("/api/auth/status")
+    .then((a) => { state.isHost = Boolean(a.authenticated); })
+    .catch(() => {})
+    .finally(() => {
+      refreshState().then(refreshLibrary).catch((err) => showToast(err.message));
+    });
   setInterval(() => { if (!document.hidden) refreshState().catch(() => {}); }, 2000);
 })();

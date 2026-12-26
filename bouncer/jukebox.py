@@ -646,10 +646,22 @@ class JukeboxManager:
         query: str = "",
         artist: str = "",
         album: str = "",
-        limit: int = 200,
+        limit: int = 0,
         hide_live: bool = True,
     ) -> dict[str, Any]:
-        q_tokens = [tok for tok in re.split(r"\s+", query.strip().lower()) if tok]
+        def _norm_search(text: str) -> str:
+            t = text.lower().replace("’", "'").replace("`", "'")
+            # Strip apostrophes inside words ("don't" -> "dont", "n'" -> "n")
+            t = re.sub(r"['\"]+", "", t)
+            # Turn punctuation/separators into spaces
+            return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+        def _compact_search(text: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+        q_norm = _norm_search(query)
+        q_tokens = [tok for tok in q_norm.split() if tok]
+        q_compact = _compact_search(query)
         artist_l = artist.strip().lower()
         album_l = album.strip().lower()
         wants_live = any(tok in ("live", "unplugged", "concert", "bootleg") for tok in q_tokens)
@@ -690,8 +702,13 @@ class JukeboxManager:
             if artist_l and t.artist.lower() != artist_l:
                 continue
             if q_tokens:
-                hay = f"{t.title} {t.artist} {t.album} {t.genre} {Path(t.path).stem}".lower()
-                if not all(tok in hay for tok in q_tokens):
+                raw_hay = f"{t.title} {t.artist} {t.album} {t.genre} {t.path}"
+                hay_norm = _norm_search(raw_hay)
+                hay_compact = _compact_search(raw_hay)
+                matched = all(tok in hay_norm for tok in q_tokens) or (
+                    len(q_compact) >= 3 and q_compact in hay_compact
+                )
+                if not matched:
                     continue
             album_label = t.album or "Single / Loose"
             album_counts[album_label] = album_counts.get(album_label, 0) + 1
@@ -701,10 +718,15 @@ class JukeboxManager:
             lp = 12 if (is_live and not wants_live) else 0
             lossless_bonus = -1 if t.is_lossless else 0
             if q_tokens:
+                title_n = _norm_search(t.title)
+                artist_n = _norm_search(t.artist)
+                album_n = _norm_search(album_label)
                 match_score = (
-                    (-4 if t.title.lower().startswith(q_tokens[0]) else 0)
-                    + (-2 if t.artist.lower().startswith(q_tokens[0]) else 0)
-                    + (-2 if album_label.lower().startswith(q_tokens[0]) else 0)
+                    (-6 if q_norm in title_n else 0)
+                    + (-4 if title_n.startswith(q_tokens[0]) else 0)
+                    + (-3 if q_norm in artist_n else 0)
+                    + (-2 if artist_n.startswith(q_tokens[0]) else 0)
+                    + (-2 if album_n.startswith(q_tokens[0]) else 0)
                 )
             else:
                 match_score = 0
@@ -729,12 +751,13 @@ class JukeboxManager:
             {"album": al, "count": c}
             for al, c in sorted(album_counts.items(), key=lambda kv: (kv[0].lower(), -kv[1]))
         ]
+        result_rows = scored if limit <= 0 else scored[:limit]
         return {
-            "tracks": [row[5].to_dict() for row in scored[:limit]],
+            "tracks": [row[5].to_dict() for row in result_rows],
             "total_matches": len(scored),
             "hidden_live_count": hidden_live_count,
-            "artists": artists[:120],
-            "albums": albums[:120],
+            "artists": artists[:200],
+            "albums": albums[:200],
             "stats": self._library_stats(),
         }
 

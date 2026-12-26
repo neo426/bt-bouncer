@@ -20,8 +20,9 @@
 
       <div class="topbar-actions">
         <span id="turn-rule-pill" class="pill copper-pill">2 songs / turn</span>
-        <span class="pill ok-pill">Guest Kiosk</span>
-        <a href="/" class="btn btn-subtle btn-xs">Host Console (PIN)</a>
+        <button id="host-unlock-btn" type="button" class="btn btn-secondary btn-xs">🔒 Host Controls</button>
+        <button id="kiosk-rescan-btn" type="button" class="btn btn-subtle btn-xs" hidden>↻ Rescan Music</button>
+        <a href="/" class="btn btn-subtle btn-xs">Host Console</a>
       </div>
     </header>
 
@@ -39,6 +40,10 @@
           </div>
           <h2 id="np-title" class="np-title">Queue a song to start the jukebox</h2>
           <p id="np-artist" class="np-artist">Pick any track below — fair round-robin turns apply automatically</p>
+          <div id="np-host-controls" style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 4px;" hidden>
+            <button id="kiosk-pause-btn" type="button" class="btn btn-secondary btn-xs">❚❚ Pause</button>
+            <button id="kiosk-eject-btn" type="button" class="btn btn-primary btn-xs">⏏ Eject / Skip</button>
+          </div>
           <div class="progress-wrap">
             <div class="progress-track">
               <div id="np-progress-fill" class="progress-fill" style="width: 0%"></div>

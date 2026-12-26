@@ -285,7 +285,8 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 album = (qs.get("album") or [""])[0]
                 hide_live_raw = (qs.get("hide_live") or ["1"])[0].strip().lower()
                 hide_live = hide_live_raw not in ("0", "false", "no", "off")
-                limit = max(1, min(2000, int((qs.get("limit") or ["250"])[0])))
+                raw_limit = int((qs.get("limit") or ["0"])[0])
+                limit = 0 if raw_limit <= 0 else min(10000, raw_limit)
                 self._send_json(
                     app.jukebox.search(query=q, artist=artist, album=album, limit=limit, hide_live=hide_live)
                 )
