@@ -298,7 +298,7 @@ def _probe_with_ffprobe(path: Path) -> dict[str, Any]:
         return {}
 
 
-def inspect_track_file(path: Path) -> Track:
+def inspect_track_file(path: Path, fast: bool = False) -> Track:
     st = path.stat()
     ext = path.suffix.lower()
     fallback_artist, fallback_title, fallback_album = _parse_filename_fallback(path)
@@ -317,7 +317,7 @@ def inspect_track_file(path: Path) -> Track:
     elif ext == ".mp3":
         meta.update(_parse_id3v2_metadata(path))
 
-    if not meta.get("duration_sec") or not meta.get("title"):
+    if not fast and (not meta.get("duration_sec") or not meta.get("title")):
         for k, v in _probe_with_ffprobe(path).items():
             meta.setdefault(k, v)
 
@@ -387,6 +387,7 @@ class JukeboxManager:
         self._use_eq_sink_fn = use_eq_sink_fn
         self._log_fn = log_fn
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
 
         # Library state
         self._db_path = Path(config.path).parent / "jukebox-library.db"
@@ -514,70 +515,101 @@ class JukeboxManager:
         if self.demo:
             self._last_scan_ts = time.time()
             return {"total": len(self._tracks), "added": 0, "removed": 0}
-        music_dir = Path(self.get_settings()["music_dir"]).expanduser()
-        if not music_dir.exists():
-            self._last_scan_ts = time.time()
-            return {"total": len(self._tracks), "added": 0, "removed": 0}
+        if not self._scan_lock.acquire(blocking=False):
+            with self._lock:
+                return {"total": len(self._tracks), "added": 0, "removed": 0}
+        try:
+            music_dir = Path(self.get_settings()["music_dir"]).expanduser()
+            if not music_dir.exists():
+                self._last_scan_ts = time.time()
+                return {"total": len(self._tracks), "added": 0, "removed": 0}
 
-        discovered: dict[str, tuple[float, int]] = {}
-        for root, dirs, files in os.walk(music_dir):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for fn in files:
-                if fn.startswith("."):
-                    continue
-                p = Path(root) / fn
-                if p.suffix.lower() not in AUDIO_EXTENSIONS:
-                    continue
-                try:
-                    st = p.stat()
-                    discovered[str(p.resolve())] = (float(st.st_mtime), int(st.st_size))
-                except OSError:
-                    continue
+            discovered: dict[str, tuple[float, int]] = {}
+            for root, dirs, files in os.walk(music_dir):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for fn in files:
+                    if fn.startswith("."):
+                        continue
+                    p = Path(root) / fn
+                    if p.suffix.lower() not in AUDIO_EXTENSIONS:
+                        continue
+                    try:
+                        st = p.stat()
+                        discovered[str(p.resolve())] = (float(st.st_mtime), int(st.st_size))
+                    except OSError:
+                        continue
 
-        with self._lock:
-            by_path = {t.path: t for t in self._tracks.values()}
-            new_tracks: list[Track] = []
-            updated: list[Track] = []
+            with self._lock:
+                existing_meta = {t.path: (t.track_id, t.mtime, t.size) for t in self._tracks.values()}
+
+            to_inspect: list[tuple[str, bool]] = []
             for fpath, (mtime, size) in discovered.items():
-                ex = by_path.get(fpath)
-                if ex and abs(ex.mtime - mtime) < 0.01 and ex.size == size:
+                ex = existing_meta.get(fpath)
+                if ex and abs(ex[1] - mtime) < 0.01 and ex[2] == size:
                     continue
-                try:
-                    t = inspect_track_file(Path(fpath))
-                except OSError:
-                    continue
-                self._tracks[t.track_id] = t
-                (new_tracks if ex is None else updated).append(t)
+                to_inspect.append((fpath, ex is None))
 
-            removed_ids = [tid for tid, t in self._tracks.items() if t.path not in discovered]
-            for tid in removed_ids:
-                self._tracks.pop(tid, None)
+            # Use instant native header/ID3v2 parsing when scanning large libraries (>150 tracks)
+            # so thousands of files index in seconds instead of spawning thousands of ffprobe calls.
+            fast_mode = len(to_inspect) > 150
+            new_tracks: list[Track] = []
+            batch: list[tuple[Track, bool]] = []
 
-            if new_tracks or updated or removed_ids:
+            def _flush_batch(items: list[tuple[Track, bool]]) -> None:
+                if not items:
+                    return
+                with self._lock:
+                    for tr, _ in items:
+                        self._tracks[tr.track_id] = tr
                 with closing(sqlite3.connect(self._db_path)) as conn:
-                    for tid in removed_ids:
-                        conn.execute("DELETE FROM tracks WHERE track_id = ?", (tid,))
-                    for t in new_tracks + updated:
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO tracks (
-                                track_id, path, title, artist, album, genre, duration_sec,
-                                sample_rate, bit_depth, fmt, is_lossless, is_hires, has_art, mtime, size
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO tracks (
+                            track_id, path, title, artist, album, genre, duration_sec,
+                            sample_rate, bit_depth, fmt, is_lossless, is_hires, has_art, mtime, size
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
                             (
                                 t.track_id, t.path, t.title, t.artist, t.album, t.genre, t.duration_sec,
                                 t.sample_rate, t.bit_depth, t.fmt, int(t.is_lossless), int(t.is_hires),
                                 int(t.has_art), t.mtime, t.size,
-                            ),
-                        )
+                            )
+                            for t, _ in items
+                        ],
+                    )
                     conn.commit()
-            self._last_scan_ts = time.time()
-            total = len(self._tracks)
 
-        if new_tracks:
-            self._match_new_tracks(new_tracks)
-        return {"total": total, "added": len(new_tracks), "removed": len(removed_ids)}
+            for fpath, is_new in to_inspect:
+                try:
+                    t = inspect_track_file(Path(fpath), fast=fast_mode)
+                except OSError:
+                    continue
+                if is_new:
+                    new_tracks.append(t)
+                batch.append((t, is_new))
+                if len(batch) >= 100:
+                    _flush_batch(batch)
+                    batch = []
+            _flush_batch(batch)
+
+            with self._lock:
+                removed_ids = [tid for tid, t in self._tracks.items() if t.path not in discovered]
+                for tid in removed_ids:
+                    self._tracks.pop(tid, None)
+                total = len(self._tracks)
+                self._last_scan_ts = time.time()
+
+            if removed_ids:
+                with closing(sqlite3.connect(self._db_path)) as conn:
+                    conn.executemany("DELETE FROM tracks WHERE track_id = ?", [(tid,) for tid in removed_ids])
+                    conn.commit()
+
+            if new_tracks:
+                self._match_new_tracks(new_tracks)
+            return {"total": total, "added": len(new_tracks), "removed": len(removed_ids)}
+        finally:
+            self._scan_lock.release()
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -939,8 +971,6 @@ class JukeboxManager:
             if sys.platform != "win32":
                 ipc_file = os.path.join(tempfile.gettempdir(), f"bouncer-mpv-{os.getpid()}-{int(time.time()*1000)}.sock")
                 cmd.append(f"--input-ipc-server={ipc_file}")
-                if self._use_eq_sink_fn and self._use_eq_sink_fn():
-                    cmd.append(f"--audio-device=pipewire/{EQ_SINK_NODE_NAME}")
             cmd.append(path)
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
