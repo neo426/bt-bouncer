@@ -644,6 +644,20 @@ class JukeboxManager:
     def search(self, query: str = "", artist: str = "", limit: int = 80) -> dict[str, Any]:
         q_tokens = [tok for tok in re.split(r"\s+", query.strip().lower()) if tok]
         artist_l = artist.strip().lower()
+        wants_live = any(tok in ("live", "unplugged", "concert", "bootleg") for tok in q_tokens)
+        live_title_re = re.compile(
+            r"(?:[\(\[\-–]\s*(?:live|unplugged|in concert|mtv unplugged)\b|\blive\s+(?:at|from|in|on|\d{4})\b|\bin concert\b|\bunplugged\b|\bbootleg\b)",
+            re.IGNORECASE,
+        )
+        live_album_re = re.compile(r"\b(?:live|unplugged|concert|bootleg)\b", re.IGNORECASE)
+
+        def _live_penalty(t: Track) -> int:
+            if wants_live:
+                return 0
+            if live_title_re.search(t.title) or live_title_re.search(Path(t.path).stem) or live_album_re.search(t.album):
+                return 12
+            return 0
+
         with self._lock:
             items = list(self._tracks.values())
         scored: list[tuple[int, Track]] = []
@@ -652,13 +666,18 @@ class JukeboxManager:
             counts[t.artist] = counts.get(t.artist, 0) + 1
             if artist_l and t.artist.lower() != artist_l:
                 continue
+            lp = _live_penalty(t)
+            lossless_bonus = -1 if t.is_lossless else 0
             if not q_tokens:
-                scored.append((0, t))
+                scored.append((lp + lossless_bonus, t))
                 continue
             hay = f"{t.title} {t.artist} {t.album} {t.genre} {Path(t.path).stem}".lower()
             if all(tok in hay for tok in q_tokens):
-                sc = (-3 if t.title.lower().startswith(q_tokens[0]) else 0) + (
-                    -2 if t.artist.lower().startswith(q_tokens[0]) else 0
+                sc = (
+                    lp
+                    + lossless_bonus
+                    + (-4 if t.title.lower().startswith(q_tokens[0]) else 0)
+                    + (-2 if t.artist.lower().startswith(q_tokens[0]) else 0)
                 )
                 scored.append((sc, t))
         scored.sort(key=lambda pair: (pair[0], pair[1].artist.lower(), pair[1].title.lower()))
