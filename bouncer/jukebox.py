@@ -84,6 +84,199 @@ def fetch_youtube_oembed(video_id: str) -> tuple[str, str]:
         return "", ""
 
 
+def _parse_duration_text(text: str) -> float:
+    parts = [p for p in re.findall(r"\d+", text or "")]
+    if not parts:
+        return 0.0
+    vals = [int(p) for p in parts]
+    if len(vals) == 2:
+        return float(vals[0] * 60 + vals[1])
+    if len(vals) == 3:
+        return float(vals[0] * 3600 + vals[1] * 60 + vals[2])
+    return 0.0
+
+
+def _extract_yt_text(obj: Any) -> str:
+    if isinstance(obj, str):
+        return obj.strip()
+    if isinstance(obj, dict):
+        if obj.get("simpleText"):
+            return str(obj["simpleText"]).strip()
+        runs = obj.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(r.get("text", "")) for r in runs if isinstance(r, dict)).strip()
+    return ""
+
+
+def parse_yt_initial_data(html: str) -> list[dict[str, Any]]:
+    """Extract public videoRenderer search entries from YouTube search page JSON (no download)."""
+    markers = ("var ytInitialData = ", 'window["ytInitialData"] = ', "ytInitialData = ")
+    data = None
+    dec = json.JSONDecoder()
+    for marker in markers:
+        idx = html.find(marker)
+        if idx != -1:
+            start = html.find("{", idx + len(marker) - 1)
+            if start != -1:
+                try:
+                    data, _ = dec.raw_decode(html, start)
+                    break
+                except json.JSONDecodeError:
+                    continue
+    if not isinstance(data, dict):
+        return []
+
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            vr = node.get("videoRenderer")
+            if isinstance(vr, dict):
+                vid = str(vr.get("videoId") or "").strip()
+                if vid and RAW_YT_ID_RE.match(vid) and vid not in seen:
+                    title = _extract_yt_text(vr.get("title"))
+                    channel = _extract_yt_text(vr.get("ownerText") or vr.get("longBylineText") or vr.get("shortBylineText"))
+                    dur_text = _extract_yt_text(vr.get("lengthText"))
+                    if title:
+                        seen.add(vid)
+                        found.append(
+                            {
+                                "video_id": vid,
+                                "title": title,
+                                "channel": channel,
+                                "duration_sec": _parse_duration_text(dur_text),
+                                "duration_text": dur_text,
+                            }
+                        )
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _walk(item)
+
+    _walk(data)
+    return found
+
+
+def search_youtube_videos(
+    query: str,
+    limit: int = 8,
+    hide_live: bool = True,
+    api_key: str = "",
+) -> list[dict[str, Any]]:
+    """Search YouTube for official music tracks (official Data API v3 or public search page fallback).
+
+    Returns metadata + video_id only for official YouTube IFrame playback — never downloads audio.
+    """
+    clean_q = (query or "").strip()
+    if len(clean_q) < 2:
+        return []
+
+    wants_live = any(tok in ("live", "unplugged", "concert", "bootleg") for tok in re.findall(r"[a-z0-9]+", clean_q.lower()))
+    live_re = re.compile(
+        r"(?:[\(\[\-–,]\s*(?:live|unplugged|in concert|concert|bootleg)\b|\blive\s+(?:at|from|in|on|@|\d{4})\b|\bin concert\b|\bunplugged\b)",
+        re.IGNORECASE,
+    )
+    search_q = clean_q if wants_live else f"{clean_q} official audio"
+
+    raw_items: list[dict[str, Any]] = []
+    effective_key = (api_key or os.environ.get("YOUTUBE_API_KEY") or "").strip()
+
+    if effective_key:
+        try:
+            api_url = (
+                "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video"
+                f"&videoCategoryId=10&maxResults={min(15, max(8, limit * 2))}"
+                f"&q={urllib.parse.quote(search_q)}&key={urllib.parse.quote(effective_key)}"
+            )
+            req = urllib.request.Request(api_url, headers={"User-Agent": "BT-Bouncer-Jukebox/1.0"})
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            for it in payload.get("items") or []:
+                vid = str((it.get("id") or {}).get("videoId") or "").strip()
+                sn = it.get("snippet") or {}
+                if vid and RAW_YT_ID_RE.match(vid):
+                    raw_items.append(
+                        {
+                            "video_id": vid,
+                            "title": str(sn.get("title") or "").strip(),
+                            "channel": str(sn.get("channelTitle") or "").strip(),
+                            "duration_sec": 0.0,
+                            "duration_text": "",
+                        }
+                    )
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError):
+            raw_items = []
+
+    if not raw_items:
+        try:
+            search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(search_q)}"
+            req = urllib.request.Request(
+                search_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            raw_items = parse_yt_initial_data(html)
+        except (OSError, ValueError, urllib.error.URLError):
+            raw_items = []
+
+    ranked: list[tuple[int, dict[str, Any]]] = []
+    for item in raw_items:
+        vid = item["video_id"]
+        title = item["title"]
+        raw_ch = item["channel"]
+        is_topic = raw_ch.endswith(" - Topic")
+        artist = raw_ch[:-8].strip() if is_topic else (raw_ch or "YouTube Music")
+        dur_sec = float(item.get("duration_sec") or 0.0)
+        # Skip livestreams (0s with no duration in HTML) or overly long mixes (>15 min)
+        if dur_sec > 900:
+            continue
+        is_live = bool(live_re.search(title))
+        if hide_live and not wants_live and is_live:
+            continue
+
+        score = 0
+        t_low = title.lower()
+        if is_topic:
+            score -= 6  # Official YouTube Music studio track!
+        if "official audio" in t_low or "audio" in t_low:
+            score -= 3
+        if "official video" in t_low or "official music video" in t_low:
+            score -= 1
+        if any(bad in t_low for bad in ("cover", "karaoke", "reaction", "tutorial", "lesson", "slowed", "reverb", "8d audio", "sped up")):
+            score += 8
+        if is_live and not wants_live:
+            score += 12
+
+        ranked.append(
+            (
+                score,
+                {
+                    "video_id": vid,
+                    "track_id": f"yt_{vid}",
+                    "title": title,
+                    "artist": artist,
+                    "album": "YouTube Music Stream",
+                    "duration_sec": dur_sec,
+                    "youtube_id": vid,
+                    "youtube_url": f"https://music.youtube.com/watch?v={vid}",
+                    "quality_badge": "YT MUSIC" if is_topic else "YT STREAM",
+                    "source": "youtube",
+                },
+            )
+        )
+
+    ranked.sort(key=lambda pair: pair[0])
+    return [row[1] for row in ranked[:limit]]
+
+
 def default_jukebox_settings() -> dict[str, Any]:
     return {
         "jukebox_name": "Latveria TouchTunes Jukebox",
@@ -94,6 +287,8 @@ def default_jukebox_settings() -> dict[str, Any]:
         "block_duplicates": True,
         "guest_queue_frozen": False,
         "auto_queue_fulfilled": True,
+        "allow_youtube_guests": True,
+        "youtube_api_key": "",
         "volume": 90,
     }
 
@@ -448,6 +643,7 @@ class JukeboxManager:
         self._last_scan_ts = 0.0
         self._folders_scanned = 0
         self._max_depth = 0
+        self._yt_search_cache: dict[tuple[str, bool], tuple[float, list[dict[str, Any]]]] = {}
 
         # Fair round-robin scheduler state
         self._priority_queue: deque[QueueItem] = deque()
@@ -527,6 +723,10 @@ class JukeboxManager:
                 s["guest_queue_frozen"] = bool(patch["guest_queue_frozen"])
             if "auto_queue_fulfilled" in patch:
                 s["auto_queue_fulfilled"] = bool(patch["auto_queue_fulfilled"])
+            if "allow_youtube_guests" in patch:
+                s["allow_youtube_guests"] = bool(patch["allow_youtube_guests"])
+            if "youtube_api_key" in patch and isinstance(patch["youtube_api_key"], str):
+                s["youtube_api_key"] = patch["youtube_api_key"].strip()[:120]
             if "volume" in patch:
                 s["volume"] = max(0, min(100, int(patch["volume"])))
                 self._send_mpv_ipc(["set_property", "volume", s["volume"]])
@@ -1119,6 +1319,41 @@ class JukeboxManager:
         self._match_new_tracks([t])
         return t
 
+    def search_youtube(self, query: str, limit: int = 8, hide_live: bool = True) -> list[dict[str, Any]]:
+        clean_q = (query or "").strip()
+        if len(clean_q) < 2:
+            return []
+        if self.demo:
+            vid = hashlib.sha1(clean_q.lower().encode("utf-8")).hexdigest()[:11]
+            return [
+                {
+                    "video_id": vid,
+                    "track_id": f"yt_{vid}",
+                    "title": f"{clean_q} (Official Audio)",
+                    "artist": "YouTube Music",
+                    "album": "YouTube Music Stream",
+                    "duration_sec": 225.0,
+                    "youtube_id": vid,
+                    "youtube_url": f"https://music.youtube.com/watch?v={vid}",
+                    "quality_badge": "YT MUSIC",
+                    "source": "youtube",
+                }
+            ]
+        cache_key = (clean_q.lower(), bool(hide_live))
+        now = time.time()
+        with self._lock:
+            cached = self._yt_search_cache.get(cache_key)
+            if cached and (now - cached[0]) < 300.0:
+                return list(cached[1][:limit])
+            api_key = str(self.get_settings().get("youtube_api_key") or "")
+
+        results = search_youtube_videos(clean_q, limit=max(8, limit), hide_live=hide_live, api_key=api_key)
+        with self._lock:
+            if len(self._yt_search_cache) > 120:
+                self._yt_search_cache.clear()
+            self._yt_search_cache[cache_key] = (now, results)
+        return list(results[:limit])
+
     def enqueue_youtube(
         self,
         url_or_id: str,
@@ -1132,9 +1367,11 @@ class JukeboxManager:
         s = self.get_settings()
         if not is_host and s["guest_queue_frozen"]:
             raise ValueError("Guest requests are currently paused by the Host.")
+        if not is_host and not s.get("allow_youtube_guests", True):
+            raise ValueError("YouTube Music streaming is currently restricted to Host only.")
         video_id = extract_youtube_video_id(url_or_id)
         if not video_id:
-            raise ValueError("Paste a valid YouTube or YouTube Music song link (e.g. music.youtube.com/watch?v=...).")
+            raise ValueError("Invalid YouTube track selection.")
 
         track_id = f"yt_{video_id}"
         clean_title = title.strip()[:120]

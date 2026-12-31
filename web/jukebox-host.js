@@ -28,6 +28,7 @@
       sptSelect: document.getElementById("jb-rule-spt"),
       frozenToggle: document.getElementById("jb-rule-frozen"),
       autoqToggle: document.getElementById("jb-rule-autoq"),
+      ytToggle: document.getElementById("jb-rule-yt"),
       musicDirInput: document.getElementById("jb-rule-dir"),
       saveDirBtn: document.getElementById("jb-rule-save-btn"),
       demoDropBtn: document.getElementById("jb-demo-drop-btn"),
@@ -69,6 +70,7 @@
       els.sptSelect.value = String(s.songs_per_turn || 2);
       els.frozenToggle.checked = Boolean(s.guest_queue_frozen);
       els.autoqToggle.checked = Boolean(s.auto_queue_fulfilled);
+      if (els.ytToggle) els.ytToggle.checked = s.allow_youtube_guests !== false;
       if (document.activeElement !== els.musicDirInput) {
         els.musicDirInput.value = s.music_dir || "";
       }
@@ -152,13 +154,14 @@
           songs_per_turn: Number(els.sptSelect.value),
           guest_queue_frozen: els.frozenToggle.checked,
           auto_queue_fulfilled: els.autoqToggle.checked,
+          allow_youtube_guests: els.ytToggle ? els.ytToggle.checked : true,
           music_dir: els.musicDirInput.value.trim(),
         }),
       });
       if (res.state) onStateUpdate(res.state);
       showToast("Jukebox rules updated");
     };
-    [els.sptSelect, els.frozenToggle, els.autoqToggle].forEach((el) => el.addEventListener("change", saveRules));
+    [els.sptSelect, els.frozenToggle, els.autoqToggle, els.ytToggle].filter(Boolean).forEach((el) => el.addEventListener("change", saveRules));
     els.saveDirBtn.addEventListener("click", saveRules);
 
     els.demoDropBtn.addEventListener("click", async () => {

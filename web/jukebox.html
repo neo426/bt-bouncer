@@ -111,22 +111,19 @@
         <div id="track-list" class="track-list"></div>
         <button id="show-all-btn" type="button" class="btn btn-subtle" style="width:100%;margin-top:8px;" hidden>Show All Tracks</button>
 
-        <div id="missing-card" class="missing-card" style="flex-direction:column;align-items:stretch;gap:10px;">
+        <div id="missing-card" class="missing-card" style="flex-direction:column;align-items:stretch;gap:10px;" hidden>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div>
-              <div id="missing-heading" class="missing-title">Not in local library? Stream via YouTube Music</div>
-              <p class="muted" style="margin:2px 0 0;">Find it on YouTube Music (Firefox), paste the link below, and it plays right in your turn (zero downloading).</p>
+              <div id="missing-heading" class="missing-title">Stream from YouTube Music (1-Tap Queue)</div>
+              <p id="yt-results-status" class="muted" style="margin:2px 0 0;">Automatically finds studio audio when a song isn't in your local library.</p>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button id="yt-firefox-search-btn" type="button" class="btn btn-secondary btn-xs" hidden>🦊 Open YT Music in Firefox</button>
-              <a id="yt-search-link" href="https://music.youtube.com/" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">▶ Find on YouTube Music ↗</a>
-              <button id="request-missing-btn" type="button" class="btn btn-subtle btn-xs" hidden>Ping Host Inbox</button>
+              <button id="yt-search-btn" type="button" class="btn btn-primary btn-xs">🔍 Search YouTube Music</button>
+              <button id="yt-firefox-search-btn" type="button" class="btn btn-secondary btn-xs" hidden>🦊 Open in Firefox</button>
+              <button id="request-missing-btn" type="button" class="btn btn-subtle btn-xs">Save to Host Inbox</button>
             </div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <input id="yt-url-input" type="url" placeholder="Paste YouTube or YouTube Music link (e.g. music.youtube.com/watch?v=...)…" style="flex:1;min-width:200px;" />
-            <button id="yt-queue-btn" type="button" class="btn btn-primary btn-xs">+ Queue YouTube Stream</button>
-          </div>
+          <div id="yt-results-list" class="track-list" style="max-height:320px;" hidden></div>
         </div>
       </section>
 

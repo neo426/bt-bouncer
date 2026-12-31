@@ -34,6 +34,10 @@
     ytPlayer: null,
     ytApiLoading: false,
     ytPendingVideoId: "",
+    ytTracks: [],
+    ytSearching: false,
+    ytLastQuery: "",
+    ytSearchTimer: null,
   };
 
   const els = {
@@ -74,10 +78,10 @@
     trackList: document.getElementById("track-list"),
     missingCard: document.getElementById("missing-card"),
     missingHeading: document.getElementById("missing-heading"),
+    ytResultsStatus: document.getElementById("yt-results-status"),
+    ytSearchBtn: document.getElementById("yt-search-btn"),
     ytFirefoxSearchBtn: document.getElementById("yt-firefox-search-btn"),
-    ytSearchLink: document.getElementById("yt-search-link"),
-    ytUrlInput: document.getElementById("yt-url-input"),
-    ytQueueBtn: document.getElementById("yt-queue-btn"),
+    ytResultsList: document.getElementById("yt-results-list"),
     requestMissingBtn: document.getElementById("request-missing-btn"),
     turnSummary: document.getElementById("turn-summary"),
     participantsStrip: document.getElementById("participants-strip"),
@@ -415,18 +419,102 @@
       : `<div class="muted" style="padding:18px 6px;">No matching studio songs in the library yet.</div>`;
 
     const q = state.query.trim();
+    els.missingCard.hidden = q.length < 2;
+    if (q.length < 2) {
+      state.ytTracks = [];
+      state.ytLastQuery = "";
+      if (els.ytResultsList) els.ytResultsList.hidden = true;
+      return;
+    }
+
     if (els.missingHeading) {
-      els.missingHeading.textContent = q.length >= 2
-        ? `Don't see "${q}" in local library? Stream it via YouTube Music`
-        : "Not in local library? Stream via YouTube Music";
+      els.missingHeading.textContent = state.tracks.length === 0
+        ? `Not in local library — streaming "${q}" from YouTube Music`
+        : `Want another version of "${q}"? Stream from YouTube Music`;
     }
-    if (els.ytSearchLink) {
-      els.ytSearchLink.href = q.length >= 1
-        ? `https://music.youtube.com/search?q=${encodeURIComponent(q)}`
-        : "https://music.youtube.com/";
+    if (els.ytSearchBtn) {
+      els.ytSearchBtn.textContent = state.ytSearching ? "Searching YouTube…" : "🔍 Search YouTube Music";
+      els.ytSearchBtn.disabled = state.ytSearching;
     }
-    if (els.requestMissingBtn) {
-      els.requestMissingBtn.hidden = q.length < 2;
+
+    // Set-it-and-forget-it: automatically search YouTube Music when 0 local matches!
+    const ytKey = `${q.toLowerCase()}|${state.hideLive ? 1 : 0}`;
+    if (state.tracks.length === 0 && state.ytLastQuery !== ytKey && !state.ytSearching) {
+      clearTimeout(state.ytSearchTimer);
+      state.ytSearchTimer = setTimeout(() => runYouTubeSearch(q), 260);
+    } else if (state.ytLastQuery !== ytKey) {
+      state.ytTracks = [];
+      if (els.ytResultsList) els.ytResultsList.hidden = true;
+      if (els.ytResultsStatus) {
+        els.ytResultsStatus.textContent = "Click Search YouTube Music to stream a version not in your local files (1-tap queue).";
+      }
+    } else {
+      renderYouTubeResults();
+    }
+  }
+
+  function renderYouTubeResults() {
+    if (!els.ytResultsList) return;
+    if (state.ytSearching) {
+      els.ytResultsList.hidden = false;
+      els.ytResultsList.innerHTML = `<div class="muted" style="padding:14px 6px;">Searching YouTube Music for studio tracks…</div>`;
+      return;
+    }
+    if (!state.ytTracks.length) {
+      els.ytResultsList.hidden = true;
+      return;
+    }
+    if (els.ytResultsStatus) {
+      els.ytResultsStatus.textContent = `${state.ytTracks.length} studio YouTube Music tracks ready — tap + Queue to play automatically in your turn.`;
+    }
+    els.ytResultsList.hidden = false;
+    els.ytResultsList.innerHTML = state.ytTracks
+      .map(
+        (t) => `
+        <div class="track-row">
+          <div class="track-info">
+            <div class="track-title">${esc(t.title)}</div>
+            <div class="track-sub">
+              <span>${esc(t.artist)}</span>
+              <span class="pill mono" style="border-color:rgba(227,167,109,0.5);color:#e3a76d;">${esc(t.quality_badge || "YT MUSIC")}</span>
+              ${t.duration_sec ? `<span class="mono">${fmtTime(t.duration_sec)}</span>` : ""}
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs yt-queue-row-btn" data-vid="${esc(t.video_id)}" data-title="${esc(t.title)}" data-artist="${esc(t.artist)}">+ Queue</button>
+        </div>`
+      )
+      .join("");
+  }
+
+  async function runYouTubeSearch(query) {
+    const cleanQ = (query || "").trim();
+    if (cleanQ.length < 2) return;
+    const ytKey = `${cleanQ.toLowerCase()}|${state.hideLive ? 1 : 0}`;
+    state.ytSearching = true;
+    state.ytLastQuery = ytKey;
+    if (els.ytSearchBtn) {
+      els.ytSearchBtn.disabled = true;
+      els.ytSearchBtn.textContent = "Searching YouTube…";
+    }
+    renderYouTubeResults();
+    try {
+      const p = new URLSearchParams({ q: cleanQ, hide_live: state.hideLive ? "1" : "0", limit: "6" });
+      const res = await api(`/api/jukebox/youtube-search?${p.toString()}`);
+      if (state.query.trim().toLowerCase() !== cleanQ.toLowerCase()) return;
+      state.ytTracks = res.tracks || [];
+      if (!state.ytTracks.length && els.ytResultsStatus) {
+        els.ytResultsStatus.textContent = `No YouTube Music results returned for "${cleanQ}" — try another spelling or Save to Host Inbox.`;
+      }
+    } catch (err) {
+      state.ytTracks = [];
+      if (els.ytResultsStatus) els.ytResultsStatus.textContent = `YouTube search unavailable (${err.message}).`;
+    } finally {
+      state.ytSearching = false;
+      if (els.ytSearchBtn) {
+        els.ytSearchBtn.disabled = false;
+        els.ytSearchBtn.textContent = "🔍 Search YouTube Music";
+      }
+      renderYouTubeResults();
     }
   }
 
@@ -441,6 +529,7 @@
       localStorage.setItem("doombox_hide_live", state.hideLive ? "1" : "0");
       state.selectedAlbum = "";
       state.limit = 250;
+      state.ytLastQuery = "";
       refreshLibrary().catch(() => {});
     });
   }
@@ -450,12 +539,15 @@
     state.limit = 250;
     els.clearSearchBtn.hidden = !state.query;
     clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(() => refreshLibrary().catch(() => {}), 140);
+    clearTimeout(state.ytSearchTimer);
+    state.searchTimer = setTimeout(() => refreshLibrary().catch(() => {}), 180);
   });
   els.clearSearchBtn.addEventListener("click", () => {
     state.query = "";
     state.selectedAlbum = "";
     state.limit = 250;
+    state.ytTracks = [];
+    state.ytLastQuery = "";
     els.searchInput.value = "";
     els.clearSearchBtn.hidden = true;
     refreshLibrary().catch(() => {});
@@ -498,6 +590,34 @@
       showToast(err.message);
     }
   });
+  if (els.ytSearchBtn) {
+    els.ytSearchBtn.addEventListener("click", () => runYouTubeSearch(state.query));
+  }
+  if (els.ytResultsList) {
+    els.ytResultsList.addEventListener("click", async (e) => {
+      const btn = e.target.closest(".yt-queue-row-btn");
+      if (!btn) return;
+      const requester = (els.guestNameInput.value || "").trim() || "Guest";
+      btn.disabled = true;
+      try {
+        const res = await api("/api/jukebox/queue-youtube", {
+          method: "POST",
+          body: JSON.stringify({
+            video_id: btn.dataset.vid,
+            title: btn.dataset.title || "",
+            artist: btn.dataset.artist || "",
+            requester,
+          }),
+        });
+        renderState(res.jukebox);
+        showToast(`Queued YouTube Music track for ${requester}!`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
   els.requestMissingBtn.addEventListener("click", async () => {
     const q = state.query.trim();
     if (!q) return;
@@ -508,35 +628,11 @@
         body: JSON.stringify({ requester, query: q }),
       });
       renderState(res.jukebox);
-      showToast(`Sent request "${q}" to Host for your next round!`);
+      showToast(`Saved "${q}" to Host Inbox!`);
     } catch (err) {
       showToast(err.message);
     }
   });
-  if (els.ytQueueBtn && els.ytUrlInput) {
-    els.ytQueueBtn.addEventListener("click", async () => {
-      const url = (els.ytUrlInput.value || "").trim();
-      if (!url) {
-        showToast("Paste a YouTube or YouTube Music link first!");
-        return;
-      }
-      const requester = (els.guestNameInput.value || "").trim() || "Guest";
-      els.ytQueueBtn.disabled = true;
-      try {
-        const res = await api("/api/jukebox/queue-youtube", {
-          method: "POST",
-          body: JSON.stringify({ url, requester, title: "" }),
-        });
-        els.ytUrlInput.value = "";
-        renderState(res.jukebox);
-        showToast(`Queued YouTube stream for ${requester}!`);
-      } catch (err) {
-        showToast(err.message);
-      } finally {
-        els.ytQueueBtn.disabled = false;
-      }
-    });
-  }
 
   if (els.ytFirefoxNowBtn) {
     els.ytFirefoxNowBtn.addEventListener("click", async () => {
@@ -552,11 +648,10 @@
   if (els.ytFirefoxSearchBtn) {
     els.ytFirefoxSearchBtn.addEventListener("click", async () => {
       const q = (state.query || "").trim();
-      const pasted = (els.ytUrlInput?.value || "").trim();
       try {
         await api("/api/jukebox/host/open-firefox", {
           method: "POST",
-          body: JSON.stringify({ url: pasted, query: q }),
+          body: JSON.stringify({ query: q }),
         });
         showToast(q ? `Opened "${q}" on YouTube Music in Firefox!` : "Opened YouTube Music in Firefox!");
       } catch (err) {

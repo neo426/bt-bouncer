@@ -292,6 +292,15 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/api/jukebox/youtube-search":
+                q = (qs.get("q") or [""])[0].strip()
+                hide_live_raw = (qs.get("hide_live") or ["1"])[0].strip().lower()
+                hide_live = hide_live_raw not in ("0", "false", "no", "off")
+                limit = max(1, min(12, int((qs.get("limit") or ["6"])[0])))
+                results = app.jukebox.search_youtube(q, limit=limit, hide_live=hide_live)
+                self._send_json({"ok": True, "query": q, "tracks": results})
+                return
+
             if path.startswith("/api/jukebox/art/"):
                 tid = path.rsplit("/", 1)[-1]
                 art = app.jukebox.get_cover_art(tid)

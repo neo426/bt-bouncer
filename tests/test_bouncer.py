@@ -597,6 +597,25 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(end_res["advanced"])
 
+        # Built-in YouTube Music search endpoint & HTML parser (zero-paste 1-tap flow)
+        from bouncer.jukebox import parse_yt_initial_data
+
+        sample_html = (
+            '<script>var ytInitialData = {"contents":{"videoRenderer":'
+            '{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Comfortably Numb"}]},'
+            '"ownerText":{"runs":[{"text":"Pink Floyd - Topic"}]},'
+            '"lengthText":{"simpleText":"6:22"}}}};</script>'
+        )
+        parsed_yt = parse_yt_initial_data(sample_html)
+        self.assertEqual(len(parsed_yt), 1)
+        self.assertEqual(parsed_yt[0]["video_id"], "dQw4w9WgXcQ")
+        self.assertEqual(parsed_yt[0]["duration_sec"], 382.0)
+
+        st, yt_search = self._req("/api/jukebox/youtube-search?q=Comfortably+Numb")
+        self.assertEqual(st, 200)
+        self.assertTrue(yt_search["ok"])
+        self.assertGreaterEqual(len(yt_search["tracks"]), 1)
+
         # Host Firefox YouTube Music launcher endpoint
         st, _ = self._req("/api/jukebox/host/open-firefox", "POST", {"query": "Tool Pneuma"})
         self.assertEqual(st, 401)
