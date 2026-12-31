@@ -298,7 +298,43 @@ def search_youtube_videos(
         )
 
     ranked.sort(key=lambda pair: pair[0])
-    return [row[1] for row in ranked[:limit]]
+    candidates = [row[1] for row in ranked[: max(limit, 10)]]
+
+    # Fast parallel oEmbed embeddability check: demote tracks whose owner disabled embedding (HTTP 401/403)
+    if candidates:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _is_oembed_allowed(vid: str) -> bool:
+            oe_url = (
+                "https://www.youtube.com/oembed?format=json&url="
+                + urllib.parse.quote(f"https://www.youtube.com/watch?v={vid}", safe="")
+            )
+            try:
+                req = urllib.request.Request(oe_url, headers={"User-Agent": "BT-Bouncer-Jukebox/1.0"})
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    return resp.status == 200
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403, 404):
+                    return False
+                return True
+            except (OSError, ValueError, urllib.error.URLError):
+                return True
+
+        embeddable: list[dict[str, Any]] = []
+        blocked: list[dict[str, Any]] = []
+        try:
+            with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+                flags = list(pool.map(lambda row: _is_oembed_allowed(row["video_id"]), candidates))
+            for row, ok in zip(candidates, flags):
+                if ok:
+                    embeddable.append(row)
+                else:
+                    blocked.append(row)
+            candidates = embeddable + blocked
+        except OSError:
+            pass
+
+    return candidates[:limit]
 
 
 def default_jukebox_settings() -> dict[str, Any]:
@@ -1388,6 +1424,7 @@ class JukeboxManager:
         priority: bool = False,
         request_id: str = "",
         alt_video_ids: list[str] | None = None,
+        duration_sec: float = 0.0,
     ) -> QueueItem:
         s = self.get_settings()
         if not is_host and s["guest_queue_frozen"]:
@@ -1417,7 +1454,7 @@ class JukeboxManager:
             av = extract_youtube_video_id(str(raw_alt))
             if av and av != video_id and av not in clean_alts:
                 clean_alts.append(av)
-            if len(clean_alts) >= 4:
+            if len(clean_alts) >= 6:
                 break
 
         yt_track = {
@@ -1430,7 +1467,7 @@ class JukeboxManager:
             "artist": clean_artist,
             "album": "YouTube Music Stream",
             "genre": "Stream",
-            "duration_sec": 0.0,
+            "duration_sec": max(0.0, float(duration_sec or 0.0)),
             "sample_rate": 48000,
             "bit_depth": 16,
             "fmt": "youtube",

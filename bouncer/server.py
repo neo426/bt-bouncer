@@ -448,6 +448,10 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 request_id = str(body.get("request_id", "")).strip()
                 raw_alts = body.get("alt_video_ids")
                 alt_ids = [str(x) for x in raw_alts] if isinstance(raw_alts, list) else []
+                try:
+                    duration_sec = float(body.get("duration_sec") or 0.0)
+                except (TypeError, ValueError):
+                    duration_sec = 0.0
                 is_host = self._is_authenticated()
                 priority = bool(body.get("priority", False)) and is_host
                 try:
@@ -460,6 +464,7 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                         priority=priority,
                         request_id=request_id if is_host else "",
                         alt_video_ids=alt_ids,
+                        duration_sec=duration_sec,
                     )
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -475,6 +480,27 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                     return
                 advanced = app.jukebox.mark_youtube_ended(str(body.get("queue_id", "")).strip())
                 self._send_json({"ok": True, "advanced": advanced, "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
+                return
+
+            if path == "/api/jukebox/youtube-fallback-firefox":
+                # Automatic hands-free fallback when record labels block iframe embedding on all matches
+                is_local = client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                if not (is_local or self._is_authenticated()):
+                    self._send_json({"error": "Only the host audio player can trigger Firefox fallback"}, HTTPStatus.FORBIDDEN)
+                    return
+                qid = str(body.get("queue_id", "")).strip()
+                st = app.jukebox.state(kiosk_url=app.kiosk_url())
+                np = st.get("now_playing") or {}
+                tr = np.get("track") or {}
+                if not np or (qid and np.get("queue_id") != qid) or not tr.get("youtube_id"):
+                    self._send_json({"ok": False, "error": "No matching active YouTube track"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    res = app.jukebox.open_youtube_in_firefox(url=str(tr.get("youtube_url") or tr.get("youtube_id")))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({**res, "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
                 return
 
             if path == "/api/jukebox/request-missing":

@@ -41,6 +41,8 @@
     ytApiLoading: false,
     ytPendingVideoId: "",
     ytAutoplayCheckTimer: null,
+    ytErrored: false,
+    ytFallbackOpenedQid: "",
     ytTracks: [],
     ytSearching: false,
     ytLastQuery: "",
@@ -151,55 +153,106 @@
       .catch(() => {});
   }
 
+  function ensureYouTubeApiLoaded() {
+    if (window.YT && window.YT.Player) return true;
+    if (!state.ytApiLoading) {
+      state.ytApiLoading = true;
+      window.onYouTubeIframeAPIReady = () => {
+        if (state.ytPendingVideoId) {
+          const vid = state.ytPendingVideoId;
+          state.ytPendingVideoId = "";
+          mountYouTubePlayer(vid);
+        }
+      };
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      document.head.appendChild(tag);
+    }
+    return false;
+  }
+
+  function triggerFirefoxAutoFallback(qid) {
+    if (!qid || state.ytFallbackOpenedQid === qid) return;
+    state.ytFallbackOpenedQid = qid;
+    if (els.ytAudioNote) {
+      els.ytAudioNote.textContent = "Label blocked inline embed on all matches — opening automatically on YouTube Music in Firefox…";
+    }
+    api("/api/jukebox/youtube-fallback-firefox", {
+      method: "POST",
+      body: JSON.stringify({ queue_id: qid }),
+    })
+      .then((res) => {
+        if (els.ytAudioNote) {
+          els.ytAudioNote.textContent = res.ok
+            ? "Opened automatically in Firefox on YouTube Music (label blocked inline embeds)."
+            : `Could not auto-open Firefox (${res.error || "use YT Music ↗"}).`;
+        }
+      })
+      .catch((err) => {
+        if (els.ytAudioNote) {
+          els.ytAudioNote.textContent = `Label blocked embeds — click YT Music ↗ (${err.message}).`;
+        }
+      });
+  }
+
   function scheduleAutoplayCheck(player) {
     clearTimeout(state.ytAutoplayCheckTimer);
     state.ytAutoplayCheckTimer = setTimeout(() => {
+      if (state.ytErrored) return;
       try {
         const st = player.getPlayerState();
         if (st === -1 || st === 5) {
           if (els.ytAudioNote) {
             els.ytAudioNote.textContent =
-              "Firefox blocked autoplay — click the icon left of the URL bar → Autoplay → Allow Audio and Video (one-time), or press ▶ above.";
+              "Autoplay paused by Firefox — in Firefox Settings → Privacy & Security → Autoplay, choose Allow Audio and Video once.";
           }
         }
       } catch (_) {}
-    }, 2400);
+    }, 2800);
   }
 
-  function buildYouTubeEmbedIframe(videoId) {
-    const iframe = document.createElement("iframe");
-    iframe.id = "yt-iframe-host";
-    iframe.width = "340";
-    iframe.height = "190";
-    iframe.frameBorder = "0";
-    iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen");
-    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
-    iframe.allowFullscreen = true;
-    const params = new URLSearchParams({
-      enablejsapi: "1",
-      autoplay: "1",
-      rel: "0",
-      playsinline: "1",
-      origin: location.origin,
-    });
-    iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
-    return iframe;
-  }
-
-  function attachYouTubePlayerEvents(iframe) {
-    if (!iframe || !window.YT || !window.YT.Player) return;
+  function mountYouTubePlayer(videoId) {
+    if (!els.ytPlayerMount) return;
+    clearTimeout(state.ytAutoplayCheckTimer);
+    state.ytErrored = false;
+    if (!ensureYouTubeApiLoaded()) {
+      state.ytPendingVideoId = videoId;
+      if (els.ytAudioNote) els.ytAudioNote.textContent = "Loading YouTube player…";
+      return;
+    }
     if (state.ytPlayer) {
       try { state.ytPlayer.destroy(); } catch (_) {}
       state.ytPlayer = null;
     }
-    state.ytPlayer = new window.YT.Player(iframe, {
+    const holder = document.createElement("div");
+    holder.id = "yt-iframe-host";
+    els.ytPlayerMount.innerHTML = "";
+    els.ytPlayerMount.appendChild(holder);
+    state.ytPlayer = new window.YT.Player(holder, {
+      width: "384",
+      height: "216",
+      videoId,
+      playerVars: {
+        autoplay: 1,
+        rel: 0,
+        playsinline: 1,
+        origin: location.origin,
+      },
       events: {
         onReady: (ev) => {
+          try {
+            const ifr = ev.target.getIframe();
+            if (ifr) {
+              ifr.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+              ifr.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen");
+            }
+          } catch (_) {}
           try { ev.target.unMute(); ev.target.setVolume(100); ev.target.playVideo(); } catch (_) {}
           scheduleAutoplayCheck(ev.target);
         },
         onStateChange: (ev) => {
           if (ev.data === window.YT.PlayerState.PLAYING) {
+            state.ytErrored = false;
             clearTimeout(state.ytAutoplayCheckTimer);
             if (els.ytAudioNote) els.ytAudioNote.textContent = "Playing YouTube stream → iFi DAC";
           } else if (ev.data === window.YT.PlayerState.ENDED && state.activeYtQueueId) {
@@ -207,57 +260,31 @@
           }
         },
         onError: (ev) => {
+          state.ytErrored = true;
+          clearTimeout(state.ytAutoplayCheckTimer);
           const code = Number(ev?.data || 0);
           if (code === 153) {
             if (els.ytAudioNote) {
-              els.ytAudioNote.textContent = "YouTube Error 153 (Firefox Referer blocked) — disable strict Referer blocking or click YT Music ↗.";
+              els.ytAudioNote.textContent = "YouTube Error 153 (Referer stripped) — opening in Firefox automatically…";
             }
+            triggerFirefoxAutoFallback(state.activeYtQueueId);
             return;
           }
           // Auto-fallback to alternate embeddable video IDs when a label blocks embedding (Error 100/101/150)
           if (state.activeYtAlts.length > 0 && (code === 100 || code === 101 || code === 150)) {
             const nextVid = state.activeYtAlts.shift();
             state.activeYtVideoId = nextVid;
-            if (els.ytAudioNote) els.ytAudioNote.textContent = `Track blocked embed (Error ${code}) — switching to next studio match…`;
+            if (els.ytAudioNote) {
+              els.ytAudioNote.textContent = `Label blocked embed (Error ${code}) — trying next studio match (${state.activeYtAlts.length} left)…`;
+            }
             mountYouTubePlayer(nextVid);
             return;
           }
-          if (els.ytAudioNote) {
-            els.ytAudioNote.textContent = `YouTube embed error ${code || "?"} — use YT Music ↗ or Eject.`;
-          }
+          // Every embed candidate was blocked by the record label — auto-open official YouTube Music in Firefox!
+          triggerFirefoxAutoFallback(state.activeYtQueueId);
         },
       },
     });
-  }
-
-  function mountYouTubePlayer(videoId) {
-    if (!els.ytPlayerMount) return;
-    clearTimeout(state.ytAutoplayCheckTimer);
-    if (state.ytPlayer) {
-      try { state.ytPlayer.destroy(); } catch (_) {}
-      state.ytPlayer = null;
-    }
-    const iframe = buildYouTubeEmbedIframe(videoId);
-    els.ytPlayerMount.innerHTML = "";
-    els.ytPlayerMount.appendChild(iframe);
-    if (window.YT && window.YT.Player) {
-      attachYouTubePlayerEvents(iframe);
-    } else {
-      state.ytPendingVideoId = videoId;
-      if (!state.ytApiLoading) {
-        state.ytApiLoading = true;
-        window.onYouTubeIframeAPIReady = () => {
-          const liveFrame = document.getElementById("yt-iframe-host");
-          if (liveFrame && state.activeYtVideoId) {
-            state.ytPendingVideoId = "";
-            attachYouTubePlayerEvents(liveFrame);
-          }
-        };
-        const tag = document.createElement("script");
-        tag.src = "https://www.youtube.com/iframe_api";
-        document.head.appendChild(tag);
-      }
-    }
   }
 
   function syncYouTubePlayback(np, pl) {
@@ -686,16 +713,18 @@
       if (!btn) return;
       const requester = (els.guestNameInput.value || "").trim() || "Guest";
       btn.disabled = true;
+      const clickedTrack = state.ytTracks.find((t) => t.video_id === btn.dataset.vid);
       const altIds = state.ytTracks
         .map((t) => t.video_id)
         .filter((v) => v && v !== btn.dataset.vid)
-        .slice(0, 4);
+        .slice(0, 6);
       try {
         const res = await api("/api/jukebox/queue-youtube", {
           method: "POST",
           body: JSON.stringify({
             video_id: btn.dataset.vid,
             alt_video_ids: altIds,
+            duration_sec: clickedTrack?.duration_sec || 0,
             title: btn.dataset.title || "",
             artist: btn.dataset.artist || "",
             requester,
@@ -829,6 +858,7 @@
     }
   });
 
+  if (state.audioHost) ensureYouTubeApiLoaded();
   api("/api/auth/status")
     .then((a) => { state.isHost = Boolean(a.authenticated); })
     .catch(() => {})
