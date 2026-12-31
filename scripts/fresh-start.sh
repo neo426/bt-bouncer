@@ -18,17 +18,8 @@ bluetoothctl system-alias "${HUB_NAME}" >/dev/null 2>&1 || true
 bluetoothctl pairable on >/dev/null 2>&1 || true
 bluetoothctl discoverable on >/dev/null 2>&1 || true
 
-echo "==> 2. Detecting & locking iFi USB DAC (GO bar / GO blu)..."
-GO_SINK="$(pactl list short sinks 2>/dev/null | awk 'tolower($2) ~ /ifi|go_bar|go_blu|alsa_output\.usb/ && $2 != "bt_bouncer_eq_sink" {print $2; exit}')"
-if [[ -n "${GO_SINK}" ]]; then
-  pactl set-default-sink "${GO_SINK}" || true
-  pactl set-sink-mute "${GO_SINK}" 0 || true
-  pactl set-sink-volume "${GO_SINK}" 100% || true
-  PYTHONPATH="${APP_DIR}" python3 -c "from bouncer.config import ConfigStore; ConfigStore().update_settings({'preferred_sink': '${GO_SINK}'})"
-  echo "  [ok] Locked USB DAC: ${GO_SINK}"
-else
-  echo "  [note] No USB DAC detected right now (using current default audio output)."
-fi
+echo "==> 2. Cleaning duplicate GO blu entries & locking real iFi DAC at 100% unity..."
+"${APP_DIR}/scripts/goblu-lock.sh" --direct || true
 
 echo "==> 3. Clearing stale jukebox search index so ~/Music scans completely fresh..."
 rm -f "${HOME}/.config/bt-bouncer/jukebox-library.db"

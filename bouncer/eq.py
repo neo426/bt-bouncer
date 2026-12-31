@@ -891,6 +891,19 @@ class EqualizerEngine:
                 self._dsp_error = ""
             return
 
+        enabled = bool(eq.get("enabled", True))
+        if not enabled:
+            self.stop_dsp()
+            self._dsp_error = ""
+            if self._pactl and sink_target and sink_target != EQ_SINK_NODE_NAME:
+                subprocess.run(
+                    [self._pactl, "set-default-sink", sink_target],
+                    capture_output=True,
+                    timeout=3.0,
+                    check=False,
+                )
+            return
+
         bands = active_filter_bands(eq)
         topology = tuple(VALID_FILTER_TYPES.get(b["type"], "bq_peaking") for b in bands)
         needs_restart = force_restart or (not self.is_dsp_running()) or (topology != self._last_topology)
@@ -910,6 +923,18 @@ class EqualizerEngine:
                     time.sleep(0.35)
                     subprocess.run(
                         [self._pactl, "set-default-sink", EQ_SINK_NODE_NAME],
+                        capture_output=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    subprocess.run(
+                        [self._pactl, "set-sink-mute", EQ_SINK_NODE_NAME, "0"],
+                        capture_output=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    subprocess.run(
+                        [self._pactl, "set-sink-volume", EQ_SINK_NODE_NAME, "100%"],
                         capture_output=True,
                         timeout=3.0,
                         check=False,

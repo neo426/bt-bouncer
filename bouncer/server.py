@@ -829,7 +829,7 @@ def create_server(
     bt = create_bluetooth_controller(config, demo=demo)
     audio = create_audio_controller(config, demo=demo)
     eq = EqualizerEngine(config, demo=demo)
-    if eq.backend_mode == "pipewire":
+    if eq.backend_mode == "pipewire" and eq.get_state().get("enabled"):
         eq.start_dsp(target_sink=str(config.get("preferred_sink") or ""))
     jukebox = JukeboxManager(
         config=config,
