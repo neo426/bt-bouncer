@@ -11,11 +11,16 @@
     ["#fdd663", "rgba(253, 214, 99, 0.16)"],
   ];
 
-  const IS_LOCAL_AUDIO_HOST = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  const IS_LOCAL_AUDIO_HOST =
+    location.hostname === "127.0.0.1" ||
+    location.hostname === "localhost" ||
+    location.hostname === "[::1]" ||
+    localStorage.getItem("doombox_audio_host") === "1";
 
   const state = {
     data: null,
     isHost: false,
+    audioHost: IS_LOCAL_AUDIO_HOST,
     tracks: [],
     totalMatches: 0,
     hiddenLiveCount: 0,
@@ -31,9 +36,11 @@
     searchTimer: null,
     activeYtQueueId: "",
     activeYtVideoId: "",
+    activeYtAlts: [],
     ytPlayer: null,
     ytApiLoading: false,
     ytPendingVideoId: "",
+    ytAutoplayCheckTimer: null,
     ytTracks: [],
     ytSearching: false,
     ytLastQuery: "",
@@ -121,25 +128,57 @@
   }
 
   function destroyYouTubePlayer() {
+    clearTimeout(state.ytAutoplayCheckTimer);
     if (state.ytPlayer) {
       try { state.ytPlayer.destroy(); } catch (_) {}
       state.ytPlayer = null;
     }
     state.activeYtQueueId = "";
     state.activeYtVideoId = "";
+    state.activeYtAlts = [];
     state.ytPendingVideoId = "";
     if (els.ytPlayerMount) els.ytPlayerMount.innerHTML = "";
     if (els.ytPlayerWrap) els.ytPlayerWrap.hidden = true;
   }
 
+  function finishYouTubeTrack(qid) {
+    if (!qid) return;
+    api("/api/jukebox/youtube-ended", {
+      method: "POST",
+      body: JSON.stringify({ queue_id: qid }),
+    })
+      .then((res) => { if (res.jukebox) renderState(res.jukebox); })
+      .catch(() => {});
+  }
+
+  function scheduleAutoplayCheck(player) {
+    clearTimeout(state.ytAutoplayCheckTimer);
+    state.ytAutoplayCheckTimer = setTimeout(() => {
+      try {
+        const st = player.getPlayerState();
+        if (st === -1 || st === 5) {
+          if (els.ytAudioNote) {
+            els.ytAudioNote.textContent =
+              "Firefox blocked autoplay — click the icon left of the URL bar → Autoplay → Allow Audio and Video (one-time), or press ▶ above.";
+          }
+        }
+      } catch (_) {}
+    }, 2400);
+  }
+
   function mountYouTubePlayer(videoId) {
     if (!els.ytPlayerMount || !window.YT || !window.YT.Player) return;
+    clearTimeout(state.ytAutoplayCheckTimer);
     if (state.ytPlayer) {
       try {
+        state.ytPlayer.unMute();
+        state.ytPlayer.setVolume(100);
         state.ytPlayer.loadVideoById(videoId);
+        scheduleAutoplayCheck(state.ytPlayer);
         return;
       } catch (_) {
-        destroyYouTubePlayer();
+        try { state.ytPlayer.destroy(); } catch (__) {}
+        state.ytPlayer = null;
       }
     }
     const holder = document.createElement("div");
@@ -150,21 +189,35 @@
       height: "190",
       width: "340",
       videoId,
-      playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1 },
+      playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1, origin: location.origin },
       events: {
         onReady: (ev) => {
-          try { ev.target.playVideo(); } catch (_) {}
+          try { ev.target.unMute(); ev.target.setVolume(100); ev.target.playVideo(); } catch (_) {}
+          scheduleAutoplayCheck(ev.target);
         },
         onStateChange: (ev) => {
-          if (ev.data === window.YT.PlayerState.ENDED && state.activeYtQueueId) {
-            const endedQid = state.activeYtQueueId;
-            api("/api/jukebox/youtube-ended", {
-              method: "POST",
-              body: JSON.stringify({ queue_id: endedQid }),
-            })
-              .then((res) => { if (res.jukebox) renderState(res.jukebox); })
-              .catch(() => {});
+          if (ev.data === window.YT.PlayerState.PLAYING) {
+            clearTimeout(state.ytAutoplayCheckTimer);
+            if (els.ytAudioNote) els.ytAudioNote.textContent = "Playing YouTube stream → iFi DAC";
+          } else if (ev.data === window.YT.PlayerState.ENDED && state.activeYtQueueId) {
+            finishYouTubeTrack(state.activeYtQueueId);
           }
+        },
+        onError: () => {
+          // Auto-fallback to alternate embeddable video IDs when a label blocks embedding (Error 101/150)
+          if (state.activeYtAlts.length > 0) {
+            const nextVid = state.activeYtAlts.shift();
+            state.activeYtVideoId = nextVid;
+            if (els.ytAudioNote) els.ytAudioNote.textContent = "Track blocked embed — switching to next studio match automatically…";
+            if (state.ytPlayer) {
+              try { state.ytPlayer.destroy(); } catch (_) {}
+              state.ytPlayer = null;
+            }
+            mountYouTubePlayer(nextVid);
+            return;
+          }
+          if (els.ytAudioNote) els.ytAudioNote.textContent = "Label blocked embed on all matches — skipping to next track…";
+          if (state.activeYtQueueId) finishYouTubeTrack(state.activeYtQueueId);
         },
       },
     });
@@ -179,14 +232,27 @@
     if (els.ytPlayerWrap) els.ytPlayerWrap.hidden = false;
     if (els.ytOpenLink) els.ytOpenLink.href = np.track.youtube_url || `https://music.youtube.com/watch?v=${ytId}`;
 
-    if (!IS_LOCAL_AUDIO_HOST) {
-      if (els.ytAudioNote) els.ytAudioNote.textContent = "Streaming on the Living Room Hub speakers";
+    if (!state.audioHost) {
+      if (els.ytAudioNote) {
+        els.ytAudioNote.innerHTML = `Playing on the Hub laptop speakers · <button type="button" id="enable-audio-host-btn" class="btn btn-subtle btn-xs" style="padding:2px 6px;">Play on THIS browser instead</button>`;
+        const btn = document.getElementById("enable-audio-host-btn");
+        if (btn) {
+          btn.onclick = () => {
+            localStorage.setItem("doombox_audio_host", "1");
+            state.audioHost = true;
+            state.activeYtQueueId = "";
+            syncYouTubePlayback(np, pl);
+          };
+        }
+      }
       if (els.ytPlayerMount) els.ytPlayerMount.innerHTML = "";
       return;
     }
 
-    if (els.ytAudioNote) els.ytAudioNote.textContent = "Playing official YouTube stream → iFi DAC";
-    if (state.activeYtQueueId === np.queue_id && state.activeYtVideoId === ytId) {
+    if (els.ytAudioNote && !els.ytAudioNote.textContent) {
+      els.ytAudioNote.textContent = "Loading YouTube stream → iFi DAC…";
+    }
+    if (state.activeYtQueueId === np.queue_id && state.activeYtVideoId) {
       if (state.ytPlayer && typeof state.ytPlayer.getPlayerState === "function") {
         try {
           const st = state.ytPlayer.getPlayerState();
@@ -199,6 +265,7 @@
 
     state.activeYtQueueId = np.queue_id;
     state.activeYtVideoId = ytId;
+    state.activeYtAlts = Array.isArray(np.track.alt_video_ids) ? [...np.track.alt_video_ids] : [];
     if (window.YT && window.YT.Player) {
       mountYouTubePlayer(ytId);
     } else {
@@ -599,11 +666,16 @@
       if (!btn) return;
       const requester = (els.guestNameInput.value || "").trim() || "Guest";
       btn.disabled = true;
+      const altIds = state.ytTracks
+        .map((t) => t.video_id)
+        .filter((v) => v && v !== btn.dataset.vid)
+        .slice(0, 4);
       try {
         const res = await api("/api/jukebox/queue-youtube", {
           method: "POST",
           body: JSON.stringify({
             video_id: btn.dataset.vid,
+            alt_video_ids: altIds,
             title: btn.dataset.title || "",
             artist: btn.dataset.artist || "",
             requester,

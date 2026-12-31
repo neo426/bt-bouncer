@@ -1363,6 +1363,7 @@ class JukeboxManager:
         is_host: bool = False,
         priority: bool = False,
         request_id: str = "",
+        alt_video_ids: list[str] | None = None,
     ) -> QueueItem:
         s = self.get_settings()
         if not is_host and s["guest_queue_frozen"]:
@@ -1387,10 +1388,19 @@ class JukeboxManager:
         if not clean_artist:
             clean_artist = "YouTube Music"
 
+        clean_alts: list[str] = []
+        for raw_alt in (alt_video_ids or []):
+            av = extract_youtube_video_id(str(raw_alt))
+            if av and av != video_id and av not in clean_alts:
+                clean_alts.append(av)
+            if len(clean_alts) >= 4:
+                break
+
         yt_track = {
             "track_id": track_id,
             "path": f"youtube://{video_id}",
             "youtube_id": video_id,
+            "alt_video_ids": clean_alts,
             "youtube_url": f"https://music.youtube.com/watch?v={video_id}",
             "title": clean_title,
             "artist": clean_artist,

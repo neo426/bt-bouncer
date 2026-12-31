@@ -445,6 +445,8 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 title = str(body.get("title", "")).strip()
                 artist = str(body.get("artist", "")).strip()
                 request_id = str(body.get("request_id", "")).strip()
+                raw_alts = body.get("alt_video_ids")
+                alt_ids = [str(x) for x in raw_alts] if isinstance(raw_alts, list) else []
                 is_host = self._is_authenticated()
                 priority = bool(body.get("priority", False)) and is_host
                 try:
@@ -456,6 +458,7 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                         is_host=is_host,
                         priority=priority,
                         request_id=request_id if is_host else "",
+                        alt_video_ids=alt_ids,
                     )
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
