@@ -597,6 +597,15 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(end_res["advanced"])
 
+        # Host Firefox YouTube Music launcher endpoint
+        st, _ = self._req("/api/jukebox/host/open-firefox", "POST", {"query": "Tool Pneuma"})
+        self.assertEqual(st, 401)
+        token = self._login()
+        st, ff_res = self._req("/api/jukebox/host/open-firefox", "POST", {"query": "Tool Pneuma"}, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(ff_res["browser"], "firefox")
+        self.assertIn("music.youtube.com/search?q=Tool%20Pneuma", ff_res["url"])
+
 
 if __name__ == "__main__":
     unittest.main()

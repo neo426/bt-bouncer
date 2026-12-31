@@ -776,6 +776,17 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"ok": ok, "state": app.full_state()})
                 return
 
+            if path == "/api/jukebox/host/open-firefox":
+                url = str(body.get("url", "")).strip()
+                query = str(body.get("query", "")).strip()
+                try:
+                    res = app.jukebox.open_youtube_in_firefox(url=url, query=query)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({**res, "state": app.full_state()})
+                return
+
             if path == "/api/jukebox/host/demo-drop" and app.demo:
                 tr = app.jukebox.demo_drop_track(str(body.get("artist", "Artist")), str(body.get("title", "Track")))
                 self._send_json({"ok": True, "track": tr.to_dict(), "state": app.full_state()})

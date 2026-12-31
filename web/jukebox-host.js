@@ -85,7 +85,7 @@
                   <div class="muted-text">Requested by ${esc(r.requester)}${r.matched_label ? ` → Matched: ${esc(r.matched_label)}` : ""}</div>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                  <a href="https://music.youtube.com/search?q=${encodeURIComponent(r.query)}" target="_blank" rel="noopener" class="btn btn-subtle btn-xs">▶ YT Music ↗</a>
+                  <button type="button" class="btn btn-subtle btn-xs jb-ff-req" data-q="${esc(r.query)}">🦊 YT Music (Firefox)</button>
                   <button type="button" class="btn btn-secondary btn-xs jb-yt-req" data-rid="${esc(r.request_id)}" data-req="${esc(r.requester)}" data-q="${esc(r.query)}">+ Queue YT</button>
                   <span class="mini-badge ${r.status === "queued" || r.status === "ready" ? "verdict-pass" : "verdict-warn"}">${esc(r.status.toUpperCase())}</span>
                   <button type="button" class="btn btn-subtle btn-xs jb-dismiss-req" data-rid="${esc(r.request_id)}">✕</button>
@@ -171,6 +171,20 @@
     });
 
     els.inboxList.addEventListener("click", async (e) => {
+      const ffBtn = e.target.closest(".jb-ff-req");
+      if (ffBtn) {
+        try {
+          const res = await api("/api/jukebox/host/open-firefox", {
+            method: "POST",
+            body: JSON.stringify({ query: ffBtn.dataset.q || "" }),
+          });
+          if (res.state) onStateUpdate(res.state);
+          showToast(`Opened "${ffBtn.dataset.q}" in Firefox on Hub!`);
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
       const ytBtn = e.target.closest(".jb-yt-req");
       if (ytBtn) {
         const url = window.prompt(`Paste YouTube or YouTube Music link for "${ytBtn.dataset.q}" (${ytBtn.dataset.req}'s turn):`);

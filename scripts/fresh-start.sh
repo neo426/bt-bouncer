@@ -66,6 +66,8 @@ echo "  Guest TouchTunes Kiosk  : http://${LAN_IP}:${PORT}/jukebox"
 echo "  mDNS Shortcut           : http://${HOST_LOCAL}:${PORT}/jukebox"
 echo "=========================================================="
 
-if command -v xdg-open >/dev/null 2>&1; then
+if command -v firefox >/dev/null 2>&1; then
+  firefox --new-tab "http://127.0.0.1:${PORT}/jukebox" >/dev/null 2>&1 &
+elif command -v xdg-open >/dev/null 2>&1; then
   xdg-open "http://127.0.0.1:${PORT}/jukebox" >/dev/null 2>&1 &
 fi

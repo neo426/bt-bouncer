@@ -24,7 +24,13 @@ if ! "${PYTHON_BIN}" -c "import socket; s=socket.socket(); s.settimeout(0.5); s.
   done
 fi
 
-# Prefer standalone frameless desktop app window mode
+# Prefer Firefox so Jukebox & YouTube Music share your signed-in Firefox session
+if command -v firefox >/dev/null 2>&1; then
+  exec firefox --new-tab "${URL}/jukebox" "${URL}" >/dev/null 2>&1 &
+  exit 0
+fi
+
+# Fallback to Chromium-family standalone window or default desktop opener
 for browser in chromium chromium-browser google-chrome google-chrome-stable brave-browser microsoft-edge; do
   if command -v "$browser" >/dev/null 2>&1; then
     exec "$browser" --app="${URL}" --class="iFi-GO-blu-Studio" --window-size=1080,820 >/dev/null 2>&1 &
@@ -32,7 +38,6 @@ for browser in chromium chromium-browser google-chrome google-chrome-stable brav
   fi
 done
 
-# Fallback to default desktop opener
 if command -v xdg-open >/dev/null 2>&1; then
   exec xdg-open "${URL}" >/dev/null 2>&1 &
 else

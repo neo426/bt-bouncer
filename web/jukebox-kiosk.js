@@ -47,6 +47,7 @@
     ejectBtn: document.getElementById("kiosk-eject-btn"),
     ytPlayerWrap: document.getElementById("yt-player-wrap"),
     ytPlayerMount: document.getElementById("yt-player-mount"),
+    ytFirefoxNowBtn: document.getElementById("yt-firefox-now-btn"),
     ytOpenLink: document.getElementById("yt-open-link"),
     ytAudioNote: document.getElementById("yt-audio-note"),
     npArtFallback: document.getElementById("np-art-fallback"),
@@ -73,6 +74,7 @@
     trackList: document.getElementById("track-list"),
     missingCard: document.getElementById("missing-card"),
     missingHeading: document.getElementById("missing-heading"),
+    ytFirefoxSearchBtn: document.getElementById("yt-firefox-search-btn"),
     ytSearchLink: document.getElementById("yt-search-link"),
     ytUrlInput: document.getElementById("yt-url-input"),
     ytQueueBtn: document.getElementById("yt-queue-btn"),
@@ -298,6 +300,12 @@
     }
     if (els.rescanBtn) {
       els.rescanBtn.hidden = !state.isHost;
+    }
+    if (els.ytFirefoxNowBtn) {
+      els.ytFirefoxNowBtn.hidden = !(state.isHost && np && np.track && np.track.youtube_id);
+    }
+    if (els.ytFirefoxSearchBtn) {
+      els.ytFirefoxSearchBtn.hidden = !state.isHost;
     }
     if (els.npHostControls) {
       els.npHostControls.hidden = !(state.isHost && np && np.track);
@@ -526,6 +534,33 @@
         showToast(err.message);
       } finally {
         els.ytQueueBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.ytFirefoxNowBtn) {
+    els.ytFirefoxNowBtn.addEventListener("click", async () => {
+      const ytUrl = state.data?.now_playing?.track?.youtube_url || "";
+      try {
+        await api("/api/jukebox/host/open-firefox", { method: "POST", body: JSON.stringify({ url: ytUrl }) });
+        showToast("Opened YouTube Music in Firefox on the Hub!");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+  if (els.ytFirefoxSearchBtn) {
+    els.ytFirefoxSearchBtn.addEventListener("click", async () => {
+      const q = (state.query || "").trim();
+      const pasted = (els.ytUrlInput?.value || "").trim();
+      try {
+        await api("/api/jukebox/host/open-firefox", {
+          method: "POST",
+          body: JSON.stringify({ url: pasted, query: q }),
+        });
+        showToast(q ? `Opened "${q}" on YouTube Music in Firefox!` : "Opened YouTube Music in Firefox!");
+      } catch (err) {
+        showToast(err.message);
       }
     });
   }

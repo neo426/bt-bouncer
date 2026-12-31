@@ -1223,6 +1223,49 @@ class JukeboxManager:
             self._start_item(nxt)
         return True
 
+    def open_youtube_in_firefox(self, url: str = "", query: str = "") -> dict[str, Any]:
+        """Launch a YouTube Music song or search directly in Firefox on the host machine."""
+        vid = extract_youtube_video_id(url)
+        if vid:
+            target_url = f"https://music.youtube.com/watch?v={vid}"
+        elif query.strip():
+            target_url = f"https://music.youtube.com/search?q={urllib.parse.quote(query.strip())}"
+        else:
+            target_url = "https://music.youtube.com/"
+
+        # Pause local mpv playback so Firefox YouTube Music plays cleanly without overlap
+        with self._lock:
+            if self._now_playing and not self._paused and not str(self._now_playing.track.get("path", "")).startswith("youtube://"):
+                self._elapsed_accum += max(0.0, time.time() - self._started_at)
+                self._paused = True
+                self._send_mpv_ipc(["set_property", "pause", True])
+
+        if self.demo:
+            self._emit_log("jukebox", f"[Demo] Opened in Firefox: {target_url}", "info")
+            return {"ok": True, "browser": "firefox", "url": target_url}
+
+        cmd: list[str] | None = None
+        for candidate in ("firefox", "firefox-esr", "/usr/bin/firefox", "/snap/bin/firefox"):
+            found = shutil.which(candidate) if not candidate.startswith("/") else (candidate if os.path.exists(candidate) else None)
+            if found:
+                cmd = [found, "--new-tab", target_url]
+                break
+        if cmd is None and shutil.which("flatpak"):
+            cmd = ["flatpak", "run", "org.mozilla.firefox", "--new-tab", target_url]
+        if cmd is None:
+            raise ValueError("Firefox not found on the host PC (install with: sudo apt install firefox).")
+
+        env = os.environ.copy()
+        if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+            env["DISPLAY"] = ":0"
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        except OSError as exc:
+            raise ValueError(f"Could not launch Firefox: {exc}") from exc
+
+        self._emit_log("jukebox", f"Opened YouTube Music in Firefox: {target_url}", "info")
+        return {"ok": True, "browser": "firefox", "url": target_url}
+
     # Player helpers
     def _kill_proc(self) -> None:
         with self._lock:

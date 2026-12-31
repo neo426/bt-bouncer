@@ -47,6 +47,7 @@
           <div id="yt-player-wrap" style="margin:8px 0;" hidden>
             <div id="yt-player-mount" style="border-radius:10px;overflow:hidden;max-width:340px;"></div>
             <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">
+              <button id="yt-firefox-now-btn" type="button" class="btn btn-secondary btn-xs" hidden>🦊 Open in Firefox (Hub)</button>
               <a id="yt-open-link" href="#" target="_blank" rel="noopener" class="btn btn-subtle btn-xs">Open on YouTube Music ↗</a>
               <span id="yt-audio-note" class="muted" style="font-size:0.78rem;"></span>
             </div>
@@ -114,9 +115,10 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div>
               <div id="missing-heading" class="missing-title">Not in local library? Stream via YouTube Music</div>
-              <p class="muted" style="margin:2px 0 0;">Find it on YouTube Music, paste the link below, and it plays right in your turn (zero downloading).</p>
+              <p class="muted" style="margin:2px 0 0;">Find it on YouTube Music (Firefox), paste the link below, and it plays right in your turn (zero downloading).</p>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="yt-firefox-search-btn" type="button" class="btn btn-secondary btn-xs" hidden>🦊 Open YT Music in Firefox</button>
               <a id="yt-search-link" href="https://music.youtube.com/" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">▶ Find on YouTube Music ↗</a>
               <button id="request-missing-btn" type="button" class="btn btn-subtle btn-xs" hidden>Ping Host Inbox</button>
             </div>
