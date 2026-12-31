@@ -11,6 +11,8 @@
     ["#fdd663", "rgba(253, 214, 99, 0.16)"],
   ];
 
+  const IS_LOCAL_AUDIO_HOST = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+
   const state = {
     data: null,
     isHost: false,
@@ -27,6 +29,11 @@
     lastQrUrl: "",
     toastTimer: null,
     searchTimer: null,
+    activeYtQueueId: "",
+    activeYtVideoId: "",
+    ytPlayer: null,
+    ytApiLoading: false,
+    ytPendingVideoId: "",
   };
 
   const els = {
@@ -38,6 +45,10 @@
     npHostControls: document.getElementById("np-host-controls"),
     pauseBtn: document.getElementById("kiosk-pause-btn"),
     ejectBtn: document.getElementById("kiosk-eject-btn"),
+    ytPlayerWrap: document.getElementById("yt-player-wrap"),
+    ytPlayerMount: document.getElementById("yt-player-mount"),
+    ytOpenLink: document.getElementById("yt-open-link"),
+    ytAudioNote: document.getElementById("yt-audio-note"),
     npArtFallback: document.getElementById("np-art-fallback"),
     npArtImg: document.getElementById("np-art-img"),
     npStatusPill: document.getElementById("np-status-pill"),
@@ -61,7 +72,10 @@
     frozenBanner: document.getElementById("frozen-banner"),
     trackList: document.getElementById("track-list"),
     missingCard: document.getElementById("missing-card"),
-    missingQueryLabel: document.getElementById("missing-query-label"),
+    missingHeading: document.getElementById("missing-heading"),
+    ytSearchLink: document.getElementById("yt-search-link"),
+    ytUrlInput: document.getElementById("yt-url-input"),
+    ytQueueBtn: document.getElementById("yt-queue-btn"),
     requestMissingBtn: document.getElementById("request-missing-btn"),
     turnSummary: document.getElementById("turn-summary"),
     participantsStrip: document.getElementById("participants-strip"),
@@ -100,6 +114,105 @@
     return payload;
   }
 
+  function destroyYouTubePlayer() {
+    if (state.ytPlayer) {
+      try { state.ytPlayer.destroy(); } catch (_) {}
+      state.ytPlayer = null;
+    }
+    state.activeYtQueueId = "";
+    state.activeYtVideoId = "";
+    state.ytPendingVideoId = "";
+    if (els.ytPlayerMount) els.ytPlayerMount.innerHTML = "";
+    if (els.ytPlayerWrap) els.ytPlayerWrap.hidden = true;
+  }
+
+  function mountYouTubePlayer(videoId) {
+    if (!els.ytPlayerMount || !window.YT || !window.YT.Player) return;
+    if (state.ytPlayer) {
+      try {
+        state.ytPlayer.loadVideoById(videoId);
+        return;
+      } catch (_) {
+        destroyYouTubePlayer();
+      }
+    }
+    const holder = document.createElement("div");
+    holder.id = "yt-iframe-host";
+    els.ytPlayerMount.innerHTML = "";
+    els.ytPlayerMount.appendChild(holder);
+    state.ytPlayer = new window.YT.Player(holder, {
+      height: "190",
+      width: "340",
+      videoId,
+      playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1 },
+      events: {
+        onReady: (ev) => {
+          try { ev.target.playVideo(); } catch (_) {}
+        },
+        onStateChange: (ev) => {
+          if (ev.data === window.YT.PlayerState.ENDED && state.activeYtQueueId) {
+            const endedQid = state.activeYtQueueId;
+            api("/api/jukebox/youtube-ended", {
+              method: "POST",
+              body: JSON.stringify({ queue_id: endedQid }),
+            })
+              .then((res) => { if (res.jukebox) renderState(res.jukebox); })
+              .catch(() => {});
+          }
+        },
+      },
+    });
+  }
+
+  function syncYouTubePlayback(np, pl) {
+    const ytId = np?.track?.youtube_id || "";
+    if (!ytId) {
+      if (state.activeYtVideoId || state.ytPlayer) destroyYouTubePlayer();
+      return;
+    }
+    if (els.ytPlayerWrap) els.ytPlayerWrap.hidden = false;
+    if (els.ytOpenLink) els.ytOpenLink.href = np.track.youtube_url || `https://music.youtube.com/watch?v=${ytId}`;
+
+    if (!IS_LOCAL_AUDIO_HOST) {
+      if (els.ytAudioNote) els.ytAudioNote.textContent = "Streaming on the Living Room Hub speakers";
+      if (els.ytPlayerMount) els.ytPlayerMount.innerHTML = "";
+      return;
+    }
+
+    if (els.ytAudioNote) els.ytAudioNote.textContent = "Playing official YouTube stream → iFi DAC";
+    if (state.activeYtQueueId === np.queue_id && state.activeYtVideoId === ytId) {
+      if (state.ytPlayer && typeof state.ytPlayer.getPlayerState === "function") {
+        try {
+          const st = state.ytPlayer.getPlayerState();
+          if (pl.paused && st === window.YT.PlayerState.PLAYING) state.ytPlayer.pauseVideo();
+          if (!pl.paused && st === window.YT.PlayerState.PAUSED) state.ytPlayer.playVideo();
+        } catch (_) {}
+      }
+      return;
+    }
+
+    state.activeYtQueueId = np.queue_id;
+    state.activeYtVideoId = ytId;
+    if (window.YT && window.YT.Player) {
+      mountYouTubePlayer(ytId);
+    } else {
+      state.ytPendingVideoId = ytId;
+      if (!state.ytApiLoading) {
+        state.ytApiLoading = true;
+        window.onYouTubeIframeAPIReady = () => {
+          if (state.ytPendingVideoId) {
+            const vid = state.ytPendingVideoId;
+            state.ytPendingVideoId = "";
+            mountYouTubePlayer(vid);
+          }
+        };
+        const tag = document.createElement("script");
+        tag.src = "https://www.youtube.com/iframe_api";
+        document.head.appendChild(tag);
+      }
+    }
+  }
+
   async function refreshState() {
     const jb = await api("/api/jukebox/state");
     renderState(jb);
@@ -132,7 +245,8 @@
     const pl = jb.player || {};
 
     els.title.textContent = s.jukebox_name || "Latveria TouchTunes Jukebox";
-    els.subtitle.textContent = `${lib.total_tracks || 0} tracks · ${lib.hires_tracks || 0} Hi-Res · PipeWire DSP → iFi GO blu`;
+    const depthInfo = lib.folders_scanned ? ` · ${lib.folders_scanned} folders (depth ${lib.max_depth || 0})` : "";
+    els.subtitle.textContent = `${lib.total_tracks || 0} tracks · ${lib.hires_tracks || 0} Hi-Res${depthInfo}`;
     els.turnRulePill.textContent = `${jb.songs_per_turn || 2} songs / turn`;
     els.frozenBanner.hidden = !s.guest_queue_frozen;
 
@@ -164,7 +278,7 @@
       } else {
         els.npArtImg.hidden = true;
         els.npArtFallback.hidden = false;
-        els.npArtFallback.textContent = (tr.artist || "DB").slice(0, 2).toUpperCase();
+        els.npArtFallback.textContent = tr.youtube_id ? "YT" : (tr.artist || "DB").slice(0, 2).toUpperCase();
       }
     } else {
       els.npTitle.textContent = "Queue a song to start the jukebox";
@@ -177,6 +291,7 @@
       els.npArtFallback.hidden = false;
       els.npArtFallback.textContent = "DB";
     }
+    syncYouTubePlayback(np, pl);
 
     if (els.hostUnlockBtn) {
       els.hostUnlockBtn.textContent = state.isHost ? "🔓 Host Mode (Lock)" : "🔒 Host Controls";
@@ -292,8 +407,19 @@
       : `<div class="muted" style="padding:18px 6px;">No matching studio songs in the library yet.</div>`;
 
     const q = state.query.trim();
-    els.missingCard.hidden = q.length < 2;
-    if (q.length >= 2) els.missingQueryLabel.textContent = q;
+    if (els.missingHeading) {
+      els.missingHeading.textContent = q.length >= 2
+        ? `Don't see "${q}" in local library? Stream it via YouTube Music`
+        : "Not in local library? Stream via YouTube Music";
+    }
+    if (els.ytSearchLink) {
+      els.ytSearchLink.href = q.length >= 1
+        ? `https://music.youtube.com/search?q=${encodeURIComponent(q)}`
+        : "https://music.youtube.com/";
+    }
+    if (els.requestMissingBtn) {
+      els.requestMissingBtn.hidden = q.length < 2;
+    }
   }
 
   els.guestNameInput.value = localStorage.getItem("doombox_guest_name") || "";
@@ -379,6 +505,30 @@
       showToast(err.message);
     }
   });
+  if (els.ytQueueBtn && els.ytUrlInput) {
+    els.ytQueueBtn.addEventListener("click", async () => {
+      const url = (els.ytUrlInput.value || "").trim();
+      if (!url) {
+        showToast("Paste a YouTube or YouTube Music link first!");
+        return;
+      }
+      const requester = (els.guestNameInput.value || "").trim() || "Guest";
+      els.ytQueueBtn.disabled = true;
+      try {
+        const res = await api("/api/jukebox/queue-youtube", {
+          method: "POST",
+          body: JSON.stringify({ url, requester, title: "" }),
+        });
+        els.ytUrlInput.value = "";
+        renderState(res.jukebox);
+        showToast(`Queued YouTube stream for ${requester}!`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        els.ytQueueBtn.disabled = false;
+      }
+    });
+  }
 
   if (els.hostUnlockBtn) {
     els.hostUnlockBtn.addEventListener("click", async () => {

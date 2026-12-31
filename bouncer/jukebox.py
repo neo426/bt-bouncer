@@ -31,14 +31,57 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import urllib.error
+import urllib.parse
+import urllib.request
+
 from .config import ConfigStore
 from .eq import EQ_SINK_NODE_NAME
 
 AUDIO_EXTENSIONS = {
-    ".flac", ".wav", ".aiff", ".aif", ".alac", ".m4a", ".mp3", ".ogg", ".opus", ".wv", ".aac",
+    ".flac", ".wav", ".aiff", ".aif", ".alac", ".m4a", ".m4b", ".mp3", ".mp2",
+    ".ogg", ".oga", ".opus", ".spx", ".wv", ".aac", ".wma", ".ape", ".mpc", ".dsf", ".dff",
 }
-LOSSLESS_EXTENSIONS = {".flac", ".wav", ".aiff", ".aif", ".alac", ".wv"}
+LOSSLESS_EXTENSIONS = {".flac", ".wav", ".aiff", ".aif", ".alac", ".wv", ".ape", ".dsf", ".dff"}
 TRACK_PREFIX_RE = re.compile(r"^\s*\d{1,3}[\s._-]+")
+GENERIC_FOLDER_NAMES = {
+    "", "music", "my music", "downloads", "audio", "songs", "tracks", "albums", "artists",
+    "mp3", "flac", "wav", "m4a", "opus", "wma", "ape", "home", "desktop", "library",
+    "downloaded music", "downloaded music and podcasts",
+}
+YOUTUBE_ID_RE = re.compile(
+    r"(?:(?:youtube\.com|music\.youtube\.com)/(?:watch\?[^#\s]*v=|embed/|shorts/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})"
+)
+RAW_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def extract_youtube_video_id(url_or_id: str) -> str | None:
+    raw = (url_or_id or "").strip()
+    if not raw:
+        return None
+    if RAW_YT_ID_RE.match(raw):
+        return raw
+    m = YOUTUBE_ID_RE.search(raw)
+    return m.group(1) if m else None
+
+
+def fetch_youtube_oembed(video_id: str) -> tuple[str, str]:
+    """Fetch official title & channel name from YouTube's public oEmbed endpoint (no download)."""
+    url = (
+        "https://www.youtube.com/oembed?format=json&url="
+        + urllib.parse.quote(f"https://www.youtube.com/watch?v={video_id}", safe="")
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "BT-Bouncer-Jukebox/1.0"})
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        title = str(data.get("title") or "").strip()
+        author = str(data.get("author_name") or "").strip()
+        if author.endswith(" - Topic"):
+            author = author[:-8].strip()
+        return title, author
+    except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError):
+        return "", ""
 
 
 def default_jukebox_settings() -> dict[str, Any]:
@@ -125,13 +168,23 @@ class MissingRequest:
         return asdict(self)
 
 
+def _is_generic_folder(name: str) -> bool:
+    low = name.strip().lower()
+    return low in GENERIC_FOLDER_NAMES or low.startswith("music ")
+
+
 def _parse_filename_fallback(path: Path) -> tuple[str, str, str]:
     stem = TRACK_PREFIX_RE.sub("", path.stem).strip()
-    album = path.parent.name if path.parent.name.lower() not in ("music", "downloads", "audio", "") else "Single"
+    meaningful_parents = [
+        p.name.strip()
+        for p in path.parents
+        if p.name and not _is_generic_folder(p.name) and p != Path.home() and p != Path("/")
+    ]
+    album = meaningful_parents[0] if meaningful_parents else "Single"
     if " - " in stem:
         parts = stem.split(" - ", 1)
         return parts[0].strip() or "Unknown Artist", parts[1].strip() or stem, album
-    artist = path.parent.parent.name if path.parent.parent.name.lower() not in ("music", "home", "") else "Unknown Artist"
+    artist = meaningful_parents[1] if len(meaningful_parents) >= 2 else (meaningful_parents[0] if meaningful_parents else "Unknown Artist")
     return artist, stem or path.name, album
 
 
@@ -393,6 +446,8 @@ class JukeboxManager:
         self._db_path = Path(config.path).parent / "jukebox-library.db"
         self._tracks: dict[str, Track] = {}
         self._last_scan_ts = 0.0
+        self._folders_scanned = 0
+        self._max_depth = 0
 
         # Fair round-robin scheduler state
         self._priority_queue: deque[QueueItem] = deque()
@@ -459,7 +514,9 @@ class JukeboxManager:
             if "host_name" in patch and str(patch["host_name"]).strip():
                 s["host_name"] = str(patch["host_name"]).strip()[:32]
             if "music_dir" in patch and str(patch["music_dir"]).strip():
-                s["music_dir"] = str(Path(str(patch["music_dir"]).strip()).expanduser())
+                parts = [str(Path(p.strip()).expanduser()) for p in re.split(r"[,;\n]+", str(patch["music_dir"])) if p.strip()]
+                if parts:
+                    s["music_dir"] = ", ".join(parts)
             if "songs_per_turn" in patch:
                 s["songs_per_turn"] = max(1, min(5, int(patch["songs_per_turn"])))
             if "max_track_minutes" in patch:
@@ -519,25 +576,73 @@ class JukeboxManager:
             with self._lock:
                 return {"total": len(self._tracks), "added": 0, "removed": 0}
         try:
-            music_dir = Path(self.get_settings()["music_dir"]).expanduser()
-            if not music_dir.exists():
+            raw_dirs = str(self.get_settings()["music_dir"] or "").strip()
+            roots: list[Path] = []
+            for part in re.split(r"[,;\n]+", raw_dirs):
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                p_root = Path(cleaned).expanduser()
+                if p_root.exists():
+                    roots.append(p_root)
+            if not roots:
                 self._last_scan_ts = time.time()
-                return {"total": len(self._tracks), "added": 0, "removed": 0}
+                return {"total": len(self._tracks), "added": 0, "removed": 0, "folders": 0, "max_depth": 0}
 
             discovered: dict[str, tuple[float, int]] = {}
-            for root, dirs, files in os.walk(music_dir):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for fn in files:
-                    if fn.startswith("."):
-                        continue
-                    p = Path(root) / fn
-                    if p.suffix.lower() not in AUDIO_EXTENSIONS:
-                        continue
+            visited_dirs: set[tuple[int, int]] = set()
+            folders_scanned = 0
+            max_depth = 0
+
+            for root_dir in roots:
+                base_depth = len(root_dir.resolve().parts)
+                for cur_root, dirs, files in os.walk(root_dir, followlinks=True):
+                    cur_path = Path(cur_root)
                     try:
-                        st = p.stat()
-                        discovered[str(p.resolve())] = (float(st.st_mtime), int(st.st_size))
+                        dst = cur_path.stat()
+                        dir_key = (int(dst.st_dev), int(dst.st_ino))
+                        if dir_key in visited_dirs:
+                            dirs[:] = []
+                            continue
+                        visited_dirs.add(dir_key)
                     except OSError:
+                        dirs[:] = []
                         continue
+
+                    folders_scanned += 1
+                    depth = max(0, len(cur_path.parts) - base_depth)
+                    if depth > max_depth:
+                        max_depth = depth
+
+                    # Keep walking arbitrarily deep (including nested Music/Music/... folders);
+                    # only skip hidden dot-directories and cycle targets.
+                    safe_dirs: list[str] = []
+                    for d in dirs:
+                        if d.startswith("."):
+                            continue
+                        try:
+                            sub_st = (cur_path / d).stat()
+                            if (int(sub_st.st_dev), int(sub_st.st_ino)) in visited_dirs:
+                                continue
+                        except OSError:
+                            continue
+                        safe_dirs.append(d)
+                    dirs[:] = safe_dirs
+
+                    for fn in files:
+                        if fn.startswith("."):
+                            continue
+                        p = cur_path / fn
+                        if p.suffix.lower() not in AUDIO_EXTENSIONS:
+                            continue
+                        try:
+                            st = p.stat()
+                            discovered[str(p.resolve())] = (float(st.st_mtime), int(st.st_size))
+                        except OSError:
+                            continue
+
+            self._folders_scanned = folders_scanned
+            self._max_depth = max_depth
 
             with self._lock:
                 existing_meta = {t.path: (t.track_id, t.mtime, t.size) for t in self._tracks.values()}
@@ -1014,6 +1119,110 @@ class JukeboxManager:
         self._match_new_tracks([t])
         return t
 
+    def enqueue_youtube(
+        self,
+        url_or_id: str,
+        requester: str,
+        title: str = "",
+        artist: str = "",
+        is_host: bool = False,
+        priority: bool = False,
+        request_id: str = "",
+    ) -> QueueItem:
+        s = self.get_settings()
+        if not is_host and s["guest_queue_frozen"]:
+            raise ValueError("Guest requests are currently paused by the Host.")
+        video_id = extract_youtube_video_id(url_or_id)
+        if not video_id:
+            raise ValueError("Paste a valid YouTube or YouTube Music song link (e.g. music.youtube.com/watch?v=...).")
+
+        track_id = f"yt_{video_id}"
+        clean_title = title.strip()[:120]
+        clean_artist = artist.strip()[:80]
+        if not clean_title and not self.demo:
+            oe_title, oe_author = fetch_youtube_oembed(video_id)
+            if oe_title:
+                clean_title = oe_title[:120]
+            if not clean_artist and oe_author:
+                clean_artist = oe_author[:80]
+        if not clean_title:
+            clean_title = f"YouTube Track ({video_id})"
+        if not clean_artist:
+            clean_artist = "YouTube Music"
+
+        yt_track = {
+            "track_id": track_id,
+            "path": f"youtube://{video_id}",
+            "youtube_id": video_id,
+            "youtube_url": f"https://music.youtube.com/watch?v={video_id}",
+            "title": clean_title,
+            "artist": clean_artist,
+            "album": "YouTube Music Stream",
+            "genre": "Stream",
+            "duration_sec": 0.0,
+            "sample_rate": 48000,
+            "bit_depth": 16,
+            "fmt": "youtube",
+            "is_lossless": False,
+            "is_hires": False,
+            "has_art": False,
+            "quality_badge": "YT STREAM",
+        }
+
+        with self._lock:
+            if not is_host and s["block_duplicates"] and self._is_dup(track_id):
+                raise ValueError(f"'{clean_title}' is already playing or in the queue.")
+            clean_name = _norm_user(requester)
+            ukey = clean_name.lower()
+            item = QueueItem(
+                queue_id=secrets.token_hex(6),
+                track=yt_track,
+                requester=clean_name,
+                is_host=is_host,
+                priority=bool(priority and is_host),
+                added_at=time.time(),
+            )
+            if item.priority:
+                self._priority_queue.append(item)
+                self._emit_log("jukebox", f"Host Priority YouTube Stream: {clean_artist} — {clean_title}", "warn")
+            else:
+                if ukey not in self._buckets:
+                    self._buckets[ukey] = deque()
+                if ukey not in self._turn_order:
+                    self._turn_order.append(ukey)
+                self._display_names[ukey] = clean_name
+                self._buckets[ukey].append(item)
+                self._emit_log("jukebox", f"{clean_name} queued YouTube stream: {clean_artist} — {clean_title}", "info")
+
+            if request_id:
+                for r in self._missing_requests:
+                    if r.request_id == request_id:
+                        r.matched_track_id = track_id
+                        r.matched_label = f"YT Stream: {clean_title}"
+                        r.status = "queued"
+                        break
+
+        if self._now_playing is None:
+            nxt = self._pop_next()
+            if nxt:
+                self._start_item(nxt)
+        return item
+
+    def mark_youtube_ended(self, queue_id: str = "") -> bool:
+        """Advance cleanly when the official YouTube IFrame player finishes a streamed track."""
+        with self._lock:
+            cur = self._now_playing
+            if cur is None:
+                return False
+            if not str(cur.track.get("path", "")).startswith("youtube://"):
+                return False
+            if queue_id and cur.queue_id != queue_id:
+                return False
+        nxt = self._pop_next()
+        if nxt:
+            self._start_item(nxt)
+        return True
+
     # Player helpers
     def _kill_proc(self) -> None:
         with self._lock:
@@ -1053,7 +1262,7 @@ class JukeboxManager:
             self._paused = False
             self._elapsed_accum = 0.0
             self._started_at = time.time()
-        if self.demo or path.startswith("demo://"):
+        if self.demo or path.startswith("demo://") or path.startswith("youtube://"):
             return
 
         vol = int(self.get_settings().get("volume", 90))
@@ -1092,6 +1301,10 @@ class JukeboxManager:
             return
         with self._lock:
             proc, paused = self._proc, self._paused
+            cur_path = str(self._now_playing.track.get("path", "")) if self._now_playing else ""
+        if cur_path.startswith("youtube://") and not self.demo:
+            # Official YouTube IFrame player on the host browser drives playback & calls mark_youtube_ended()
+            return
         if proc is not None:
             if proc.poll() is not None:
                 nxt = self._pop_next()
@@ -1128,6 +1341,8 @@ class JukeboxManager:
             "lossless_tracks": lossless,
             "hires_tracks": hires,
             "artists": artists,
+            "folders_scanned": self._folders_scanned,
+            "max_depth": self._max_depth,
             "last_scan_ts": self._last_scan_ts,
         }
 

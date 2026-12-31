@@ -430,6 +430,40 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"ok": True, "item": item.to_dict(), "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
                 return
 
+            if path == "/api/jukebox/queue-youtube":
+                url = str(body.get("url", "") or body.get("video_id", "")).strip()
+                requester = str(body.get("requester", "Guest")).strip()
+                title = str(body.get("title", "")).strip()
+                artist = str(body.get("artist", "")).strip()
+                request_id = str(body.get("request_id", "")).strip()
+                is_host = self._is_authenticated()
+                priority = bool(body.get("priority", False)) and is_host
+                try:
+                    item = app.jukebox.enqueue_youtube(
+                        url,
+                        requester=requester,
+                        title=title,
+                        artist=artist,
+                        is_host=is_host,
+                        priority=priority,
+                        request_id=request_id if is_host else "",
+                    )
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "item": item.to_dict(), "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
+                return
+
+            if path == "/api/jukebox/youtube-ended":
+                # Allow localhost audio host browser or authenticated Host to advance when YT embed ends
+                is_local = client_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+                if not (is_local or self._is_authenticated()):
+                    self._send_json({"error": "Only the host audio player can advance YouTube tracks"}, HTTPStatus.FORBIDDEN)
+                    return
+                advanced = app.jukebox.mark_youtube_ended(str(body.get("queue_id", "")).strip())
+                self._send_json({"ok": True, "advanced": advanced, "jukebox": app.jukebox.state(kiosk_url=app.kiosk_url())})
+                return
+
             if path == "/api/jukebox/request-missing":
                 requester = str(body.get("requester", "Guest")).strip()
                 query = str(body.get("query", "")).strip()

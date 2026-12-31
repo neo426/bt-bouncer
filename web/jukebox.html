@@ -44,6 +44,13 @@
             <button id="kiosk-pause-btn" type="button" class="btn btn-secondary btn-xs">❚❚ Pause</button>
             <button id="kiosk-eject-btn" type="button" class="btn btn-primary btn-xs">⏏ Eject / Skip</button>
           </div>
+          <div id="yt-player-wrap" style="margin:8px 0;" hidden>
+            <div id="yt-player-mount" style="border-radius:10px;overflow:hidden;max-width:340px;"></div>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">
+              <a id="yt-open-link" href="#" target="_blank" rel="noopener" class="btn btn-subtle btn-xs">Open on YouTube Music ↗</a>
+              <span id="yt-audio-note" class="muted" style="font-size:0.78rem;"></span>
+            </div>
+          </div>
           <div class="progress-wrap">
             <div class="progress-track">
               <div id="np-progress-fill" class="progress-fill" style="width: 0%"></div>
@@ -103,14 +110,21 @@
         <div id="track-list" class="track-list"></div>
         <button id="show-all-btn" type="button" class="btn btn-subtle" style="width:100%;margin-top:8px;" hidden>Show All Tracks</button>
 
-        <div id="missing-card" class="missing-card" hidden>
-          <div>
-            <div class="missing-title">Don't see "<span id="missing-query-label"></span>" yet?</div>
-            <p class="muted">Ping the Host so it's ready by your next turn—and pick another track while you wait!</p>
+        <div id="missing-card" class="missing-card" style="flex-direction:column;align-items:stretch;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div id="missing-heading" class="missing-title">Not in local library? Stream via YouTube Music</div>
+              <p class="muted" style="margin:2px 0 0;">Find it on YouTube Music, paste the link below, and it plays right in your turn (zero downloading).</p>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <a id="yt-search-link" href="https://music.youtube.com/" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">▶ Find on YouTube Music ↗</a>
+              <button id="request-missing-btn" type="button" class="btn btn-subtle btn-xs" hidden>Ping Host Inbox</button>
+            </div>
           </div>
-          <button id="request-missing-btn" type="button" class="btn btn-primary">
-            Request Song for Next Round
-          </button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input id="yt-url-input" type="url" placeholder="Paste YouTube or YouTube Music link (e.g. music.youtube.com/watch?v=...)…" style="flex:1;min-width:200px;" />
+            <button id="yt-queue-btn" type="button" class="btn btn-primary btn-xs">+ Queue YouTube Stream</button>
+          </div>
         </div>
       </section>
 

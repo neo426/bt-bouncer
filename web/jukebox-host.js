@@ -84,7 +84,9 @@
                   <div class="enh-title">${esc(r.query)}</div>
                   <div class="muted-text">Requested by ${esc(r.requester)}${r.matched_label ? ` → Matched: ${esc(r.matched_label)}` : ""}</div>
                 </div>
-                <div style="display:flex;gap:6px;align-items:center;">
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <a href="https://music.youtube.com/search?q=${encodeURIComponent(r.query)}" target="_blank" rel="noopener" class="btn btn-subtle btn-xs">▶ YT Music ↗</a>
+                  <button type="button" class="btn btn-secondary btn-xs jb-yt-req" data-rid="${esc(r.request_id)}" data-req="${esc(r.requester)}" data-q="${esc(r.query)}">+ Queue YT</button>
                   <span class="mini-badge ${r.status === "queued" || r.status === "ready" ? "verdict-pass" : "verdict-warn"}">${esc(r.status.toUpperCase())}</span>
                   <button type="button" class="btn btn-subtle btn-xs jb-dismiss-req" data-rid="${esc(r.request_id)}">✕</button>
                 </div>
@@ -169,6 +171,27 @@
     });
 
     els.inboxList.addEventListener("click", async (e) => {
+      const ytBtn = e.target.closest(".jb-yt-req");
+      if (ytBtn) {
+        const url = window.prompt(`Paste YouTube or YouTube Music link for "${ytBtn.dataset.q}" (${ytBtn.dataset.req}'s turn):`);
+        if (!url) return;
+        try {
+          const res = await api("/api/jukebox/queue-youtube", {
+            method: "POST",
+            body: JSON.stringify({
+              url: url.trim(),
+              requester: ytBtn.dataset.req || "Guest",
+              title: ytBtn.dataset.q || "",
+              request_id: ytBtn.dataset.rid || "",
+            }),
+          });
+          if (res.jukebox) render(res.jukebox);
+          showToast(`Queued YouTube stream for ${ytBtn.dataset.req}!`);
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
       const btn = e.target.closest(".jb-dismiss-req");
       if (!btn) return;
       const res = await api("/api/jukebox/host/dismiss-request", {

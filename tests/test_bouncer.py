@@ -545,6 +545,58 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(drop["state"]["jukebox"]["missing_requests"][0]["status"], "queued")
 
+    def test_deep_nested_music_scan_and_youtube_stream_queue(self) -> None:
+        from bouncer.config import ConfigStore
+        from bouncer.jukebox import JukeboxManager, extract_youtube_video_id
+
+        self.assertEqual(extract_youtube_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_youtube_video_id("https://youtu.be/abcDEF12345"), "abcDEF12345")
+        self.assertIsNone(extract_youtube_video_id("not-a-youtube-url"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            music = root / "Music"
+            deep = music / "Music" / "OldBackup" / "Music" / "Metallica" / "Master of Puppets"
+            deep.mkdir(parents=True)
+            (deep / "01 - Battery.mp3").write_bytes(b"fake-mp3-data")
+            (deep / "02 - Orion.wma").write_bytes(b"fake-wma-data")
+
+            ext_folder = root / "ExternalVault" / "Tool" / "Lateralus"
+            ext_folder.mkdir(parents=True)
+            (ext_folder / "01 - The Grudge.ape").write_bytes(b"fake-ape-data")
+            (music / "LinkedVault").symlink_to(root / "ExternalVault")
+
+            cfg = ConfigStore(root / "config.json")
+            jb = JukeboxManager(cfg, demo=False)
+            jb.update_settings({"music_dir": str(music)})
+            res = jb.scan_library()
+            self.assertEqual(res["total"], 3)
+            stats = jb._library_stats()
+            self.assertGreaterEqual(stats["max_depth"], 4)
+            self.assertGreaterEqual(stats["folders_scanned"], 5)
+
+            # Verify fallback skips generic "Music" folders and picks real artist/album
+            s = jb.search(query="battery", limit=0)
+            self.assertEqual(len(s["tracks"]), 1)
+            self.assertEqual(s["tracks"][0]["artist"], "Metallica")
+            self.assertEqual(s["tracks"][0]["album"], "Master of Puppets")
+
+        # Test HTTP YouTube stream queueing + round-robin advance via /api/jukebox/youtube-ended
+        st, yt_res = self._req(
+            "/api/jukebox/queue-youtube",
+            "POST",
+            {"url": "https://music.youtube.com/watch?v=dQw4w9WgXcQ", "requester": "Rob", "title": "Test YT Track"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(yt_res["item"]["track"]["youtube_id"], "dQw4w9WgXcQ")
+        self.assertEqual(yt_res["jukebox"]["now_playing"]["track"]["quality_badge"], "YT STREAM")
+
+        # Localhost YouTube IFrame ended callback advances cleanly
+        qid = yt_res["jukebox"]["now_playing"]["queue_id"]
+        st, end_res = self._req("/api/jukebox/youtube-ended", "POST", {"queue_id": qid})
+        self.assertEqual(st, 200)
+        self.assertTrue(end_res["advanced"])
+
 
 if __name__ == "__main__":
     unittest.main()
