@@ -149,6 +149,29 @@ def parse_yt_initial_data(html: str) -> list[dict[str, Any]]:
                                 "duration_text": dur_text,
                             }
                         )
+            lv = node.get("lockupViewModel")
+            if isinstance(lv, dict):
+                vid = str(lv.get("contentId") or "").strip()
+                if vid and RAW_YT_ID_RE.match(vid) and vid not in seen:
+                    meta = ((lv.get("metadata") or {}).get("lockupMetadataViewModel")) or {}
+                    title = str(((meta.get("title") or {}).get("content")) or "").strip()
+                    channel = ""
+                    rows = (((meta.get("metadata") or {}).get("contentMetadataViewModel")) or {}).get("metadataRows") or []
+                    if rows and isinstance(rows[0], dict):
+                        parts = rows[0].get("metadataParts") or []
+                        if parts and isinstance(parts[0], dict):
+                            channel = str(((parts[0].get("text") or {}).get("content")) or "").strip()
+                    if title:
+                        seen.add(vid)
+                        found.append(
+                            {
+                                "video_id": vid,
+                                "title": title,
+                                "channel": channel,
+                                "duration_sec": 0.0,
+                                "duration_text": "",
+                            }
+                        )
             for v in node.values():
                 if isinstance(v, (dict, list)):
                     _walk(v)
@@ -219,6 +242,7 @@ def search_youtube_videos(
                 headers={
                     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
                     "Accept-Language": "en-US,en;q=0.9",
+                    "Cookie": "SOCS=CAI; CONSENT=YES+cb",
                 },
             )
             with urllib.request.urlopen(req, timeout=6.0) as resp:

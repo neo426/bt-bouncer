@@ -166,30 +166,33 @@
     }, 2400);
   }
 
-  function mountYouTubePlayer(videoId) {
-    if (!els.ytPlayerMount || !window.YT || !window.YT.Player) return;
-    clearTimeout(state.ytAutoplayCheckTimer);
+  function buildYouTubeEmbedIframe(videoId) {
+    const iframe = document.createElement("iframe");
+    iframe.id = "yt-iframe-host";
+    iframe.width = "340";
+    iframe.height = "190";
+    iframe.frameBorder = "0";
+    iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen");
+    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    iframe.allowFullscreen = true;
+    const params = new URLSearchParams({
+      enablejsapi: "1",
+      autoplay: "1",
+      rel: "0",
+      playsinline: "1",
+      origin: location.origin,
+    });
+    iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
+    return iframe;
+  }
+
+  function attachYouTubePlayerEvents(iframe) {
+    if (!iframe || !window.YT || !window.YT.Player) return;
     if (state.ytPlayer) {
-      try {
-        state.ytPlayer.unMute();
-        state.ytPlayer.setVolume(100);
-        state.ytPlayer.loadVideoById(videoId);
-        scheduleAutoplayCheck(state.ytPlayer);
-        return;
-      } catch (_) {
-        try { state.ytPlayer.destroy(); } catch (__) {}
-        state.ytPlayer = null;
-      }
+      try { state.ytPlayer.destroy(); } catch (_) {}
+      state.ytPlayer = null;
     }
-    const holder = document.createElement("div");
-    holder.id = "yt-iframe-host";
-    els.ytPlayerMount.innerHTML = "";
-    els.ytPlayerMount.appendChild(holder);
-    state.ytPlayer = new window.YT.Player(holder, {
-      height: "190",
-      width: "340",
-      videoId,
-      playerVars: { autoplay: 1, rel: 0, modestbranding: 1, playsinline: 1, origin: location.origin },
+    state.ytPlayer = new window.YT.Player(iframe, {
       events: {
         onReady: (ev) => {
           try { ev.target.unMute(); ev.target.setVolume(100); ev.target.playVideo(); } catch (_) {}
@@ -203,24 +206,58 @@
             finishYouTubeTrack(state.activeYtQueueId);
           }
         },
-        onError: () => {
-          // Auto-fallback to alternate embeddable video IDs when a label blocks embedding (Error 101/150)
-          if (state.activeYtAlts.length > 0) {
+        onError: (ev) => {
+          const code = Number(ev?.data || 0);
+          if (code === 153) {
+            if (els.ytAudioNote) {
+              els.ytAudioNote.textContent = "YouTube Error 153 (Firefox Referer blocked) — disable strict Referer blocking or click YT Music ↗.";
+            }
+            return;
+          }
+          // Auto-fallback to alternate embeddable video IDs when a label blocks embedding (Error 100/101/150)
+          if (state.activeYtAlts.length > 0 && (code === 100 || code === 101 || code === 150)) {
             const nextVid = state.activeYtAlts.shift();
             state.activeYtVideoId = nextVid;
-            if (els.ytAudioNote) els.ytAudioNote.textContent = "Track blocked embed — switching to next studio match automatically…";
-            if (state.ytPlayer) {
-              try { state.ytPlayer.destroy(); } catch (_) {}
-              state.ytPlayer = null;
-            }
+            if (els.ytAudioNote) els.ytAudioNote.textContent = `Track blocked embed (Error ${code}) — switching to next studio match…`;
             mountYouTubePlayer(nextVid);
             return;
           }
-          if (els.ytAudioNote) els.ytAudioNote.textContent = "Label blocked embed on all matches — skipping to next track…";
-          if (state.activeYtQueueId) finishYouTubeTrack(state.activeYtQueueId);
+          if (els.ytAudioNote) {
+            els.ytAudioNote.textContent = `YouTube embed error ${code || "?"} — use YT Music ↗ or Eject.`;
+          }
         },
       },
     });
+  }
+
+  function mountYouTubePlayer(videoId) {
+    if (!els.ytPlayerMount) return;
+    clearTimeout(state.ytAutoplayCheckTimer);
+    if (state.ytPlayer) {
+      try { state.ytPlayer.destroy(); } catch (_) {}
+      state.ytPlayer = null;
+    }
+    const iframe = buildYouTubeEmbedIframe(videoId);
+    els.ytPlayerMount.innerHTML = "";
+    els.ytPlayerMount.appendChild(iframe);
+    if (window.YT && window.YT.Player) {
+      attachYouTubePlayerEvents(iframe);
+    } else {
+      state.ytPendingVideoId = videoId;
+      if (!state.ytApiLoading) {
+        state.ytApiLoading = true;
+        window.onYouTubeIframeAPIReady = () => {
+          const liveFrame = document.getElementById("yt-iframe-host");
+          if (liveFrame && state.activeYtVideoId) {
+            state.ytPendingVideoId = "";
+            attachYouTubePlayerEvents(liveFrame);
+          }
+        };
+        const tag = document.createElement("script");
+        tag.src = "https://www.youtube.com/iframe_api";
+        document.head.appendChild(tag);
+      }
+    }
   }
 
   function syncYouTubePlayback(np, pl) {
@@ -266,24 +303,7 @@
     state.activeYtQueueId = np.queue_id;
     state.activeYtVideoId = ytId;
     state.activeYtAlts = Array.isArray(np.track.alt_video_ids) ? [...np.track.alt_video_ids] : [];
-    if (window.YT && window.YT.Player) {
-      mountYouTubePlayer(ytId);
-    } else {
-      state.ytPendingVideoId = ytId;
-      if (!state.ytApiLoading) {
-        state.ytApiLoading = true;
-        window.onYouTubeIframeAPIReady = () => {
-          if (state.ytPendingVideoId) {
-            const vid = state.ytPendingVideoId;
-            state.ytPendingVideoId = "";
-            mountYouTubePlayer(vid);
-          }
-        };
-        const tag = document.createElement("script");
-        tag.src = "https://www.youtube.com/iframe_api";
-        document.head.appendChild(tag);
-      }
-    }
+    mountYouTubePlayer(ytId);
   }
 
   async function refreshState() {
