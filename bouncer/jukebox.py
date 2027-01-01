@@ -1685,8 +1685,20 @@ class JukeboxManager:
         except (OSError, subprocess.TimeoutExpired):
             return False
 
+    def _focus_jukebox_window(self) -> None:
+        """Raise & focus our Latveria TouchTunes / BT Bouncer browser window back on top of the TV."""
+        env = self._gui_env()
+        protected_words = ("latveria", "touchtunes", "bt bouncer", "host console", "ifi go blu")
+        for wid, wtitle in self._list_x11_windows():
+            if any(p in wtitle.lower() for p in protected_words):
+                if self._wmctrl_bin:
+                    subprocess.run([self._wmctrl_bin, "-ia", wid], capture_output=True, timeout=1.5, check=False, env=env)
+                elif self._xdotool_bin:
+                    subprocess.run([self._xdotool_bin, "windowactivate", wid], capture_output=True, timeout=1.5, check=False, env=env)
+                return
+
     def _reclaim_firefox_handoff(self, reason: str = "") -> None:
-        """Stop Firefox YouTube playback, close ONLY the dedicated YouTube window, and refocus our Jukebox."""
+        """Stop Firefox YouTube playback, close ONLY the dedicated spawned YouTube window, and refocus our Jukebox."""
         with self._lock:
             handoff = self._ff_handoff
             self._ff_handoff = None
@@ -1699,21 +1711,22 @@ class JukeboxManager:
         # 1. Immediately pause Firefox media so YouTube Autoplay never starts a second random song
         self._control_firefox_mpris("pause")
 
-        # 2. Close ONLY the dedicated YouTube window (never touch Latveria TouchTunes / BT Bouncer!)
+        # 2. Close ONLY the dedicated YouTube window spawned for this track (never touch Rob's main Jukebox window!)
         env = self._gui_env()
         baseline: set[str] = set(handoff.get("baseline_windows") or [])
         windows = self._list_x11_windows()
         closed_any = False
-        app_window_id = ""
         protected_words = ("latveria", "touchtunes", "bt bouncer", "host console", "ifi go blu")
 
         for wid, wtitle in windows:
             tl = wtitle.lower()
             if any(p in tl for p in protected_words):
-                app_window_id = wid
                 continue
-            is_yt = ("youtube music" in tl) or ("- youtube" in tl) or (wid not in baseline and "youtube" in tl)
-            if is_yt:
+            if baseline:
+                is_spawned_yt = (wid not in baseline) and ("youtube" in tl or "mozilla firefox" in tl)
+            else:
+                is_spawned_yt = ("youtube music" in tl) or ("- youtube" in tl)
+            if is_spawned_yt:
                 if self._wmctrl_bin:
                     subprocess.run([self._wmctrl_bin, "-ic", wid], capture_output=True, timeout=1.5, check=False, env=env)
                     closed_any = True
@@ -1721,12 +1734,8 @@ class JukeboxManager:
                     subprocess.run([self._xdotool_bin, "windowclose", wid], capture_output=True, timeout=1.5, check=False, env=env)
                     closed_any = True
 
-        # 3. Raise & refocus our Jukebox / Host Console window back to the front
-        if app_window_id:
-            if self._wmctrl_bin:
-                subprocess.run([self._wmctrl_bin, "-ia", app_window_id], capture_output=True, timeout=1.5, check=False, env=env)
-            elif self._xdotool_bin:
-                subprocess.run([self._xdotool_bin, "windowactivate", app_window_id], capture_output=True, timeout=1.5, check=False, env=env)
+        # 3. Raise & refocus our Jukebox / TV Karaoke window back to the front
+        self._focus_jukebox_window()
 
         msg = f"Reclaimed control from Firefox YouTube ({reason or 'song finished'})"
         if closed_any:
@@ -1756,12 +1765,20 @@ class JukeboxManager:
         mpris = self._query_firefox_mpris()
         should_reclaim = False
         reclaim_reason = ""
+        should_refocus_tv = False
 
         if mpris is not None:
             _pl, status, length_sec, pos_sec, mtitle = mpris
             st_low = status.lower()
             mtitle_words = {w for w in re.findall(r"[a-z0-9]+", mtitle.lower()) if len(w) >= 3}
             title_overlaps = bool(track_words and mtitle_words and (track_words & mtitle_words))
+
+            # If Firefox opened paused due to browser policy, nudge MPRIS play once automatically
+            if st_low == "paused" and not paused and not handoff.get("kickstarted") and (now - launched_at) >= 2.2:
+                with self._lock:
+                    if self._ff_handoff and self._ff_handoff.get("queue_id") == qid:
+                        self._ff_handoff["kickstarted"] = True
+                self._control_firefox_mpris("play")
 
             # Detect short pre-roll ads so we never cut off before the actual song starts
             is_short_ad = (
@@ -1784,8 +1801,13 @@ class JukeboxManager:
                             h["locked_title"] = mtitle
                             h["locked_length"] = length_sec if length_sec > 10.0 else expected_dur
                             h["last_pos"] = pos_sec
+                            self._elapsed_accum = max(0.0, pos_sec)
+                            self._started_at = now
                             if h["locked_length"] > 0 and self._now_playing and self._now_playing.queue_id == qid:
                                 self._now_playing.track["duration_sec"] = round(h["locked_length"], 1)
+                            if not h.get("refocused"):
+                                h["refocused"] = True
+                                should_refocus_tv = True
                         else:
                             if length_sec > 10.0 and locked_len == 0.0:
                                 h["locked_length"] = length_sec
@@ -1793,7 +1815,7 @@ class JukeboxManager:
                                 if self._now_playing and self._now_playing.queue_id == qid:
                                     self._now_playing.track["duration_sec"] = round(length_sec, 1)
 
-                            # Sync live progress bar in /jukebox
+                            # Sync live progress bar & Karaoke lyrics in /jukebox
                             if pos_sec >= 0.0:
                                 self._elapsed_accum = pos_sec
                                 self._started_at = now
@@ -1803,7 +1825,7 @@ class JukeboxManager:
                             if eff_len > 15.0 and pos_sec >= (eff_len - 1.5) and (now - playing_since) >= 8.0:
                                 should_reclaim = True
                                 reclaim_reason = "song reached end"
-                            # Trigger 2: YouTube Music Autoplay jumped to a different song title!
+                            # Trigger 2: YouTube Autoplay jumped to a different song title!
                             elif (
                                 prev_locked
                                 and mtitle
@@ -1824,17 +1846,22 @@ class JukeboxManager:
                     should_reclaim = True
                     reclaim_reason = "playback stopped"
         else:
-            # No MPRIS player visible — check if user closed the YouTube window manually or duration expired
+            # No MPRIS player visible — check if user closed the spawned YouTube window manually
             if (now - launched_at) >= 12.0:
+                baseline: set[str] = set(handoff.get("baseline_windows") or [])
                 windows = self._list_x11_windows()
-                if windows:
-                    has_yt_win = any(
-                        ("youtube" in wt.lower()) and not any(p in wt.lower() for p in ("latveria", "touchtunes", "bt bouncer"))
-                        for _, wt in windows
-                    )
-                    if not has_yt_win:
+                if windows and baseline:
+                    has_spawned = any(wid not in baseline for wid, _ in windows)
+                    if not has_spawned:
                         should_reclaim = True
                         reclaim_reason = "YouTube window closed"
+
+        # Bring Big-Screen TV Karaoke Jukebox back on top shortly after the background YouTube window starts playing
+        if should_refocus_tv or (not handoff.get("refocused") and (now - launched_at) >= 4.0):
+            with self._lock:
+                if self._ff_handoff and self._ff_handoff.get("queue_id") == qid:
+                    self._ff_handoff["refocused"] = True
+            self._focus_jukebox_window()
 
         # Failsafe duration timer in case MPRIS never reported length/status
         if not should_reclaim and not paused and expected_dur > 15.0:
@@ -1858,21 +1885,23 @@ class JukeboxManager:
         track_artist: str = "",
         duration_sec: float = 0.0,
     ) -> dict[str, Any]:
-        """Launch a YouTube Music song or search directly in Firefox on the host machine.
+        """Launch a YouTube song or search directly in Firefox on the host machine.
 
-        When one_and_done_queue_id is supplied, opens a dedicated Firefox window for that
-        single track, monitors playback via MPRIS, closes the window before YouTube Autoplay
-        takes over, refocuses /jukebox, and advances the queue automatically.
+        When one_and_done_queue_id is supplied, opens a dedicated Firefox window on
+        www.youtube.com/watch (which autoplays reliably even when signed out), monitors
+        playback via MPRIS, keeps the TV Karaoke Jukebox window on top, closes ONLY that
+        window before YouTube Autoplay takes over, and advances the queue automatically.
         """
         vid = extract_youtube_video_id(url)
         if vid:
-            target_url = f"https://music.youtube.com/watch?v={vid}"
+            # www.youtube.com/watch autoplays reliably even when signed out (unlike music.youtube.com)
+            target_url = f"https://www.youtube.com/watch?v={vid}" if one_and_done_queue_id else f"https://music.youtube.com/watch?v={vid}"
         elif query.strip():
             target_url = f"https://music.youtube.com/search?q={urllib.parse.quote(query.strip())}"
         else:
             target_url = "https://music.youtube.com/"
 
-        # Pause local mpv playback so Firefox YouTube Music plays cleanly without overlap
+        # Pause local mpv playback so Firefox YouTube plays cleanly without overlap
         with self._lock:
             if self._now_playing and not self._paused and not str(self._now_playing.track.get("path", "")).startswith("youtube://"):
                 self._elapsed_accum += max(0.0, time.time() - self._started_at)
@@ -1896,6 +1925,8 @@ class JukeboxManager:
                         "locked_title": "",
                         "locked_length": 0.0,
                         "last_pos": 0.0,
+                        "kickstarted": False,
+                        "refocused": False,
                         "baseline_windows": [],
                     }
             self._emit_log("jukebox", f"[Demo] Opened in Firefox: {target_url}", "info")
@@ -1934,15 +1965,17 @@ class JukeboxManager:
                     "locked_title": "",
                     "locked_length": 0.0,
                     "last_pos": 0.0,
+                    "kickstarted": False,
+                    "refocused": False,
                     "baseline_windows": baseline_windows,
                 }
             self._emit_log(
                 "jukebox",
-                f"One-and-done Firefox handoff started for '{track_title or vid}' — will reclaim control when track ends.",
+                f"One-and-done Firefox handoff started for '{track_title or vid}' — keeping TV Karaoke on top & reclaiming when done.",
                 "info",
             )
         else:
-            self._emit_log("jukebox", f"Opened YouTube Music in Firefox: {target_url}", "info")
+            self._emit_log("jukebox", f"Opened YouTube in Firefox: {target_url}", "info")
         return {"ok": True, "browser": "firefox", "url": target_url, "one_and_done": bool(one_and_done_queue_id)}
 
     # Player helpers
@@ -1985,7 +2018,25 @@ class JukeboxManager:
             self._paused = False
             self._elapsed_accum = 0.0
             self._started_at = time.time()
-        if self.demo or path.startswith("demo://") or path.startswith("youtube://"):
+        if self.demo or path.startswith("demo://"):
+            return
+        if path.startswith("youtube://"):
+            # Launch one-and-done Firefox player immediately from the server (zero reliance on a focused browser tab!)
+            vid = str(item.track.get("youtube_id") or "")
+            if vid:
+                def _launch_yt() -> None:
+                    try:
+                        self.open_youtube_in_firefox(
+                            url=vid,
+                            one_and_done_queue_id=item.queue_id,
+                            track_title=str(item.track.get("title") or ""),
+                            track_artist=str(item.track.get("artist") or ""),
+                            duration_sec=float(item.track.get("duration_sec") or 0.0),
+                        )
+                    except Exception as exc:
+                        self._emit_log("jukebox", f"Firefox YouTube launch failed: {exc}", "warn")
+
+                threading.Thread(target=_launch_yt, name="bouncer-yt-launch", daemon=True).start()
             return
 
         vol = int(self.get_settings().get("volume", 90))
@@ -2029,7 +2080,6 @@ class JukeboxManager:
         if cur_path.startswith("youtube://") and not self.demo:
             if has_ff_handoff:
                 self._poll_firefox_handoff()
-            # Otherwise official YouTube IFrame player on the host browser drives playback & calls mark_youtube_ended()
             return
         if proc is not None:
             if proc.poll() is not None:
@@ -2050,6 +2100,8 @@ class JukeboxManager:
     def _elapsed(self) -> float:
         with self._lock:
             if self._now_playing is None:
+                return 0.0
+            if self._ff_handoff is not None and float(self._ff_handoff.get("playing_since") or 0.0) == 0.0:
                 return 0.0
             if self._paused:
                 return round(self._elapsed_accum, 1)

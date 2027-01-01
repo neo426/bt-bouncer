@@ -333,9 +333,10 @@
       return;
     }
     if (els.ytPlayerWrap) els.ytPlayerWrap.hidden = false;
-    if (els.ytOpenLink) els.ytOpenLink.href = np.track.youtube_url || `https://music.youtube.com/watch?v=${ytId}`;
+    if (els.ytOpenLink) els.ytOpenLink.href = np.track.youtube_url || `https://www.youtube.com/watch?v=${ytId}`;
 
-    if (pl && pl.firefox_handoff) {
+    // Server launches & monitors Firefox automatically for YouTube tracks — never fight it with a duplicate iframe
+    if (pl && (pl.firefox_handoff || !state.data?.demo)) {
       clearTimeout(state.ytAutoplayCheckTimer);
       if (state.ytPlayer) {
         try { state.ytPlayer.destroy(); } catch (_) {}
@@ -346,7 +347,9 @@
       state.activeYtVideoId = ytId;
       state.ytFallbackOpenedQid = np.queue_id;
       if (els.ytAudioNote) {
-        els.ytAudioNote.textContent = "Playing 1 song in Firefox — Jukebox automatically closes it & takes back control when it ends (or hit Eject).";
+        els.ytAudioNote.textContent = pl.firefox_handoff
+          ? "Streaming on Hub Firefox (one-and-done — auto-closes & advances when song ends)."
+          : "Launching YouTube stream on Hub Firefox…";
       }
       return;
     }
@@ -1174,6 +1177,6 @@
     .finally(() => {
       refreshState().then(refreshLibrary).catch((err) => showToast(err.message));
     });
-  setInterval(() => { if (!document.hidden) refreshState().catch(() => {}); }, 2000);
+  setInterval(() => { if (state.audioHost || !document.hidden) refreshState().catch(() => {}); }, 2000);
   setInterval(() => { if (!document.hidden) tickKaraokeSync(false); }, 100);
 })();

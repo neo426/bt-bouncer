@@ -13,6 +13,15 @@ if [ ! -x "${PYTHON_BIN}" ]; then
   PYTHON_BIN="python3"
 fi
 
+# Ensure Firefox never blocks unmuted autoplay on our local Jukebox or YouTube handoff windows
+for prof in "${HOME}/.mozilla/firefox/"*.default* "${HOME}/snap/firefox/common/.mozilla/firefox/"*.default*; do
+  if [ -d "$prof" ]; then
+    ujs="${prof}/user.js"
+    grep -q 'media.autoplay.default' "$ujs" 2>/dev/null || echo 'user_pref("media.autoplay.default", 0);' >> "$ujs"
+    grep -q 'media.autoplay.blocking_policy' "$ujs" 2>/dev/null || echo 'user_pref("media.autoplay.blocking_policy", 0);' >> "$ujs"
+  fi
+done
+
 # Clean duplicate GO blu entries, lock onto the real GO blu output (USB or A2DP), and set 100% unity gain
 if [ -x "${APP_DIR}/scripts/goblu-lock.sh" ]; then
   "${APP_DIR}/scripts/goblu-lock.sh" --keep-eq-pref || true
