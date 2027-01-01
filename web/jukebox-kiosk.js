@@ -182,9 +182,10 @@
       body: JSON.stringify({ queue_id: qid }),
     })
       .then((res) => {
+        if (res.jukebox) renderState(res.jukebox);
         if (els.ytAudioNote) {
           els.ytAudioNote.textContent = res.ok
-            ? "Opened automatically in Firefox on YouTube Music (label blocked inline embeds)."
+            ? "Playing 1 song in Firefox — Jukebox takes back control automatically when it ends (or hit Eject)."
             : `Could not auto-open Firefox (${res.error || "use YT Music ↗"}).`;
         }
       })
@@ -295,6 +296,22 @@
     }
     if (els.ytPlayerWrap) els.ytPlayerWrap.hidden = false;
     if (els.ytOpenLink) els.ytOpenLink.href = np.track.youtube_url || `https://music.youtube.com/watch?v=${ytId}`;
+
+    if (pl && pl.firefox_handoff) {
+      clearTimeout(state.ytAutoplayCheckTimer);
+      if (state.ytPlayer) {
+        try { state.ytPlayer.destroy(); } catch (_) {}
+        state.ytPlayer = null;
+      }
+      if (els.ytPlayerMount) els.ytPlayerMount.innerHTML = "";
+      state.activeYtQueueId = np.queue_id;
+      state.activeYtVideoId = ytId;
+      state.ytFallbackOpenedQid = np.queue_id;
+      if (els.ytAudioNote) {
+        els.ytAudioNote.textContent = "Playing 1 song in Firefox — Jukebox automatically closes it & takes back control when it ends (or hit Eject).";
+      }
+      return;
+    }
 
     if (!state.audioHost) {
       if (els.ytAudioNote) {

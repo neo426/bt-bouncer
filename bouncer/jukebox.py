@@ -194,7 +194,8 @@ def search_youtube_videos(
 
     Returns metadata + video_id only for official YouTube IFrame playback — never downloads audio.
     """
-    clean_q = (query or "").strip()
+    clean_q = re.sub(r"[._/|\\]+", " ", (query or "")).strip()
+    clean_q = re.sub(r"\s+", " ", clean_q)
     if len(clean_q) < 2:
         return []
 
@@ -234,9 +235,9 @@ def search_youtube_videos(
         except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError):
             raw_items = []
 
-    if not raw_items:
+    def _fetch_public_yt(q_str: str) -> list[dict[str, Any]]:
         try:
-            search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(search_q)}"
+            search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(q_str)}"
             req = urllib.request.Request(
                 search_url,
                 headers={
@@ -247,9 +248,19 @@ def search_youtube_videos(
             )
             with urllib.request.urlopen(req, timeout=6.0) as resp:
                 html = resp.read().decode("utf-8", errors="ignore")
-            raw_items = parse_yt_initial_data(html)
+            return parse_yt_initial_data(html)
         except (OSError, ValueError, urllib.error.URLError):
-            raw_items = []
+            return []
+
+    if not raw_items:
+        raw_items = _fetch_public_yt(search_q)
+        # If adding "official audio" was too strict for a loose/voice-typed query, broaden to plain query
+        if len(raw_items) < 4 and search_q != clean_q:
+            seen_vids = {r["video_id"] for r in raw_items}
+            for extra in _fetch_public_yt(clean_q):
+                if extra["video_id"] not in seen_vids:
+                    seen_vids.add(extra["video_id"])
+                    raw_items.append(extra)
 
     ranked: list[tuple[int, dict[str, Any]]] = []
     for item in raw_items:
@@ -719,6 +730,10 @@ class JukeboxManager:
         # Player state
         self._mpv_bin = None if demo else shutil.which("mpv")
         self._ffplay_bin = None if demo else shutil.which("ffplay")
+        self._playerctl_bin = None if demo else shutil.which("playerctl")
+        self._wmctrl_bin = None if demo else shutil.which("wmctrl")
+        self._xdotool_bin = None if demo else shutil.which("xdotool")
+        self._ff_handoff: dict[str, Any] | None = None
         self._proc: subprocess.Popen[Any] | None = None
         self._ipc_path = ""
         self._paused = False
@@ -1002,6 +1017,7 @@ class JukeboxManager:
     def stop(self) -> None:
         self._stop_event.set()
         self._kill_proc()
+        self._reclaim_firefox_handoff("shutdown")
         for th in (self._watcher_thread, self._player_thread):
             if th and th.is_alive():
                 th.join(timeout=1.5)
@@ -1265,6 +1281,7 @@ class JukeboxManager:
 
     def skip(self) -> QueueItem | None:
         self._kill_proc()
+        self._reclaim_firefox_handoff("skipped by Host")
         nxt = self._pop_next()
         if nxt:
             self._start_item(nxt)
@@ -1275,15 +1292,20 @@ class JukeboxManager:
         with self._lock:
             if self._now_playing is None:
                 return False
+            has_ff = bool(self._ff_handoff)
             if self._paused:
                 self._paused = False
                 self._started_at = time.time()
                 self._send_mpv_ipc(["set_property", "pause", False])
+                new_paused = False
             else:
                 self._elapsed_accum += max(0.0, time.time() - self._started_at)
                 self._paused = True
                 self._send_mpv_ipc(["set_property", "pause", True])
-            return self._paused
+                new_paused = True
+        if has_ff:
+            self._control_firefox_mpris("pause" if new_paused else "play")
+        return new_paused
 
     def veto(self, queue_id: str) -> bool:
         with self._lock:
@@ -1517,7 +1539,7 @@ class JukeboxManager:
         return item
 
     def mark_youtube_ended(self, queue_id: str = "") -> bool:
-        """Advance cleanly when the official YouTube IFrame player finishes a streamed track."""
+        """Advance cleanly when the official YouTube IFrame or Firefox handoff finishes a streamed track."""
         with self._lock:
             cur = self._now_playing
             if cur is None:
@@ -1526,13 +1548,320 @@ class JukeboxManager:
                 return False
             if queue_id and cur.queue_id != queue_id:
                 return False
+            had_ff = bool(self._ff_handoff and (not queue_id or self._ff_handoff.get("queue_id") == queue_id))
+        if had_ff:
+            self._reclaim_firefox_handoff("track finished")
         nxt = self._pop_next()
         if nxt:
             self._start_item(nxt)
         return True
 
-    def open_youtube_in_firefox(self, url: str = "", query: str = "") -> dict[str, Any]:
-        """Launch a YouTube Music song or search directly in Firefox on the host machine."""
+    def _gui_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+            env["DISPLAY"] = ":0"
+        if not env.get("XAUTHORITY"):
+            xauth = Path.home() / ".Xauthority"
+            if xauth.exists():
+                env["XAUTHORITY"] = str(xauth)
+        if not env.get("DBUS_SESSION_BUS_ADDRESS") and hasattr(os, "getuid"):
+            bus = f"/run/user/{os.getuid()}/bus"
+            if os.path.exists(bus):
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        return env
+
+    def _list_x11_windows(self) -> list[tuple[str, str]]:
+        """Return [(window_id, title), ...] on X11 via wmctrl or xdotool."""
+        env = self._gui_env()
+        out: list[tuple[str, str]] = []
+        if self._wmctrl_bin:
+            try:
+                proc = subprocess.run(
+                    [self._wmctrl_bin, "-l"],
+                    capture_output=True, text=True, timeout=2.0, check=False, env=env,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        parts = line.split(None, 3)
+                        if len(parts) >= 4:
+                            out.append((parts[0], parts[3].strip()))
+                    return out
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if self._xdotool_bin:
+            try:
+                proc = subprocess.run(
+                    [self._xdotool_bin, "search", "--onlyvisible", "--name", "."],
+                    capture_output=True, text=True, timeout=2.0, check=False, env=env,
+                )
+                if proc.returncode == 0:
+                    for wid in proc.stdout.splitlines():
+                        wid = wid.strip()
+                        if not wid:
+                            continue
+                        nm = subprocess.run(
+                            [self._xdotool_bin, "getwindowname", wid],
+                            capture_output=True, text=True, timeout=1.0, check=False, env=env,
+                        )
+                        out.append((wid, (nm.stdout or "").strip()))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return out
+
+    def _find_firefox_mpris_player(self) -> str | None:
+        if not self._playerctl_bin:
+            return None
+        env = self._gui_env()
+        try:
+            proc = subprocess.run(
+                [self._playerctl_bin, "-l"],
+                capture_output=True, text=True, timeout=1.5, check=False, env=env,
+            )
+            if proc.returncode != 0:
+                return None
+            ff_players = [p.strip() for p in proc.stdout.splitlines() if p.strip().lower().startswith("firefox")]
+            if not ff_players:
+                return None
+            if len(ff_players) == 1:
+                return ff_players[0]
+            # Prefer whichever Firefox MPRIS instance is actively Playing
+            for pl in ff_players:
+                st = subprocess.run(
+                    [self._playerctl_bin, "-p", pl, "status"],
+                    capture_output=True, text=True, timeout=1.0, check=False, env=env,
+                )
+                if (st.stdout or "").strip().lower() == "playing":
+                    return pl
+            return ff_players[0]
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def _query_firefox_mpris(self) -> tuple[str, str, float, float, str] | None:
+        """Return (player, status, length_sec, pos_sec, title) for active Firefox MPRIS session."""
+        pl = self._find_firefox_mpris_player()
+        if not pl or not self._playerctl_bin:
+            return None
+        env = self._gui_env()
+        try:
+            proc = subprocess.run(
+                [
+                    self._playerctl_bin, "-p", pl, "metadata", "--format",
+                    "{{status}}\t{{mpris:length}}\t{{position}}\t{{xesam:title}}",
+                ],
+                capture_output=True, text=True, timeout=1.5, check=False, env=env,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return None
+            parts = proc.stdout.strip().split("\t", 3)
+            while len(parts) < 4:
+                parts.append("")
+            status = parts[0].strip()
+            try:
+                length_sec = float(int(parts[1].strip())) / 1_000_000.0 if parts[1].strip().isdigit() else 0.0
+            except ValueError:
+                length_sec = 0.0
+            try:
+                pos_sec = float(int(parts[2].strip())) / 1_000_000.0 if parts[2].strip().isdigit() else 0.0
+            except ValueError:
+                pos_sec = 0.0
+            title = parts[3].strip()
+            return pl, status, length_sec, pos_sec, title
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def _control_firefox_mpris(self, action: str) -> bool:
+        pl = self._find_firefox_mpris_player()
+        if not pl or not self._playerctl_bin:
+            return False
+        env = self._gui_env()
+        try:
+            proc = subprocess.run(
+                [self._playerctl_bin, "-p", pl, action],
+                capture_output=True, text=True, timeout=1.5, check=False, env=env,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def _reclaim_firefox_handoff(self, reason: str = "") -> None:
+        """Stop Firefox YouTube playback, close ONLY the dedicated YouTube window, and refocus our Jukebox."""
+        with self._lock:
+            handoff = self._ff_handoff
+            self._ff_handoff = None
+        if not handoff:
+            return
+        if self.demo:
+            self._emit_log("jukebox", f"[Demo] Reclaimed control from Firefox YouTube ({reason or 'done'}).", "info")
+            return
+
+        # 1. Immediately pause Firefox media so YouTube Autoplay never starts a second random song
+        self._control_firefox_mpris("pause")
+
+        # 2. Close ONLY the dedicated YouTube window (never touch Latveria TouchTunes / BT Bouncer!)
+        env = self._gui_env()
+        baseline: set[str] = set(handoff.get("baseline_windows") or [])
+        windows = self._list_x11_windows()
+        closed_any = False
+        app_window_id = ""
+        protected_words = ("latveria", "touchtunes", "bt bouncer", "host console", "ifi go blu")
+
+        for wid, wtitle in windows:
+            tl = wtitle.lower()
+            if any(p in tl for p in protected_words):
+                app_window_id = wid
+                continue
+            is_yt = ("youtube music" in tl) or ("- youtube" in tl) or (wid not in baseline and "youtube" in tl)
+            if is_yt:
+                if self._wmctrl_bin:
+                    subprocess.run([self._wmctrl_bin, "-ic", wid], capture_output=True, timeout=1.5, check=False, env=env)
+                    closed_any = True
+                elif self._xdotool_bin:
+                    subprocess.run([self._xdotool_bin, "windowclose", wid], capture_output=True, timeout=1.5, check=False, env=env)
+                    closed_any = True
+
+        # 3. Raise & refocus our Jukebox / Host Console window back to the front
+        if app_window_id:
+            if self._wmctrl_bin:
+                subprocess.run([self._wmctrl_bin, "-ia", app_window_id], capture_output=True, timeout=1.5, check=False, env=env)
+            elif self._xdotool_bin:
+                subprocess.run([self._xdotool_bin, "windowactivate", app_window_id], capture_output=True, timeout=1.5, check=False, env=env)
+
+        msg = f"Reclaimed control from Firefox YouTube ({reason or 'song finished'})"
+        if closed_any:
+            msg += " — closed YouTube window & returned to Jukebox."
+        self._emit_log("jukebox", msg, "info")
+
+    def _poll_firefox_handoff(self) -> None:
+        """Monitor an active one-and-done Firefox YouTube song and take back control the instant it ends."""
+        with self._lock:
+            handoff = dict(self._ff_handoff) if self._ff_handoff else None
+            cur = self._now_playing
+            paused = self._paused
+        if not handoff or cur is None or cur.queue_id != handoff.get("queue_id"):
+            if handoff:
+                self._reclaim_firefox_handoff("queue moved on")
+            return
+
+        now = time.time()
+        launched_at = float(handoff.get("launched_at") or now)
+        expected_dur = float(handoff.get("duration_sec") or 0.0)
+        qid = str(handoff.get("queue_id") or "")
+        track_words = {
+            w for w in re.findall(r"[a-z0-9]+", f"{handoff.get('title', '')} {handoff.get('artist', '')}".lower())
+            if len(w) >= 3
+        }
+
+        mpris = self._query_firefox_mpris()
+        should_reclaim = False
+        reclaim_reason = ""
+
+        if mpris is not None:
+            _pl, status, length_sec, pos_sec, mtitle = mpris
+            st_low = status.lower()
+            mtitle_words = {w for w in re.findall(r"[a-z0-9]+", mtitle.lower()) if len(w) >= 3}
+            title_overlaps = bool(track_words and mtitle_words and (track_words & mtitle_words))
+
+            # Detect short pre-roll ads so we never cut off before the actual song starts
+            is_short_ad = (
+                expected_dur >= 60.0
+                and 0.0 < length_sec < 40.0
+                and not title_overlaps
+            )
+
+            if st_low == "playing" and not is_short_ad:
+                with self._lock:
+                    h = self._ff_handoff
+                    if h and h.get("queue_id") == qid:
+                        prev_locked = str(h.get("locked_title") or "")
+                        playing_since = float(h.get("playing_since") or 0.0)
+                        last_pos = float(h.get("last_pos") or 0.0)
+                        locked_len = float(h.get("locked_length") or 0.0)
+
+                        if playing_since == 0.0:
+                            h["playing_since"] = now
+                            h["locked_title"] = mtitle
+                            h["locked_length"] = length_sec if length_sec > 10.0 else expected_dur
+                            h["last_pos"] = pos_sec
+                            if h["locked_length"] > 0 and self._now_playing and self._now_playing.queue_id == qid:
+                                self._now_playing.track["duration_sec"] = round(h["locked_length"], 1)
+                        else:
+                            if length_sec > 10.0 and locked_len == 0.0:
+                                h["locked_length"] = length_sec
+                                locked_len = length_sec
+                                if self._now_playing and self._now_playing.queue_id == qid:
+                                    self._now_playing.track["duration_sec"] = round(length_sec, 1)
+
+                            # Sync live progress bar in /jukebox
+                            if pos_sec >= 0.0:
+                                self._elapsed_accum = pos_sec
+                                self._started_at = now
+
+                            # Trigger 1: Song reached the very end (pre-empt YouTube Autoplay!)
+                            eff_len = locked_len or expected_dur
+                            if eff_len > 15.0 and pos_sec >= (eff_len - 1.5) and (now - playing_since) >= 8.0:
+                                should_reclaim = True
+                                reclaim_reason = "song reached end"
+                            # Trigger 2: YouTube Music Autoplay jumped to a different song title!
+                            elif (
+                                prev_locked
+                                and mtitle
+                                and mtitle.lower() != prev_locked.lower()
+                                and (now - playing_since) >= 10.0
+                            ):
+                                should_reclaim = True
+                                reclaim_reason = "stopped YouTube Autoplay jump"
+                            # Trigger 3: Position wrapped back to 0s after playing >20s (Autoplay next track)
+                            elif last_pos > 20.0 and pos_sec < 4.0 and (now - playing_since) >= 12.0:
+                                should_reclaim = True
+                                reclaim_reason = "track restarted/autoplayed"
+
+                            h["last_pos"] = pos_sec
+            elif st_low == "stopped":
+                playing_since = float(handoff.get("playing_since") or 0.0)
+                if playing_since > 0.0 and (now - playing_since) >= 8.0:
+                    should_reclaim = True
+                    reclaim_reason = "playback stopped"
+        else:
+            # No MPRIS player visible — check if user closed the YouTube window manually or duration expired
+            if (now - launched_at) >= 12.0:
+                windows = self._list_x11_windows()
+                if windows:
+                    has_yt_win = any(
+                        ("youtube" in wt.lower()) and not any(p in wt.lower() for p in ("latveria", "touchtunes", "bt bouncer"))
+                        for _, wt in windows
+                    )
+                    if not has_yt_win:
+                        should_reclaim = True
+                        reclaim_reason = "YouTube window closed"
+
+        # Failsafe duration timer in case MPRIS never reported length/status
+        if not should_reclaim and not paused and expected_dur > 15.0:
+            locked_len = float(handoff.get("locked_length") or expected_dur)
+            last_pos = float(handoff.get("last_pos") or 0.0)
+            mpris_actively_mid_song = (mpris is not None and mpris[1].lower() == "playing" and 0.0 < last_pos < (locked_len - 5.0))
+            if not mpris_actively_mid_song and (now - launched_at) >= (expected_dur + 12.0):
+                should_reclaim = True
+                reclaim_reason = "track duration elapsed"
+
+        if should_reclaim:
+            self._reclaim_firefox_handoff(reclaim_reason)
+            self.mark_youtube_ended(qid)
+
+    def open_youtube_in_firefox(
+        self,
+        url: str = "",
+        query: str = "",
+        one_and_done_queue_id: str = "",
+        track_title: str = "",
+        track_artist: str = "",
+        duration_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        """Launch a YouTube Music song or search directly in Firefox on the host machine.
+
+        When one_and_done_queue_id is supplied, opens a dedicated Firefox window for that
+        single track, monitors playback via MPRIS, closes the window before YouTube Autoplay
+        takes over, refocuses /jukebox, and advances the queue automatically.
+        """
         vid = extract_youtube_video_id(url)
         if vid:
             target_url = f"https://music.youtube.com/watch?v={vid}"
@@ -1548,31 +1877,71 @@ class JukeboxManager:
                 self._paused = True
                 self._send_mpv_ipc(["set_property", "pause", True])
 
+        if one_and_done_queue_id:
+            self._reclaim_firefox_handoff("replacing previous handoff")
+
         if self.demo:
+            if one_and_done_queue_id:
+                with self._lock:
+                    self._ff_handoff = {
+                        "queue_id": one_and_done_queue_id,
+                        "video_id": vid or "",
+                        "title": track_title,
+                        "artist": track_artist,
+                        "duration_sec": float(duration_sec or 0.0),
+                        "launched_at": time.time(),
+                        "playing_since": 0.0,
+                        "locked_title": "",
+                        "locked_length": 0.0,
+                        "last_pos": 0.0,
+                        "baseline_windows": [],
+                    }
             self._emit_log("jukebox", f"[Demo] Opened in Firefox: {target_url}", "info")
-            return {"ok": True, "browser": "firefox", "url": target_url}
+            return {"ok": True, "browser": "firefox", "url": target_url, "one_and_done": bool(one_and_done_queue_id)}
+
+        baseline_windows = [wid for wid, _ in self._list_x11_windows()] if one_and_done_queue_id else []
+        open_flag = "--new-window" if one_and_done_queue_id else "--new-tab"
 
         cmd: list[str] | None = None
         for candidate in ("firefox", "firefox-esr", "/usr/bin/firefox", "/snap/bin/firefox"):
             found = shutil.which(candidate) if not candidate.startswith("/") else (candidate if os.path.exists(candidate) else None)
             if found:
-                cmd = [found, "--new-tab", target_url]
+                cmd = [found, open_flag, target_url]
                 break
         if cmd is None and shutil.which("flatpak"):
-            cmd = ["flatpak", "run", "org.mozilla.firefox", "--new-tab", target_url]
+            cmd = ["flatpak", "run", "org.mozilla.firefox", open_flag, target_url]
         if cmd is None:
             raise ValueError("Firefox not found on the host PC (install with: sudo apt install firefox).")
 
-        env = os.environ.copy()
-        if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
-            env["DISPLAY"] = ":0"
+        env = self._gui_env()
         try:
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         except OSError as exc:
             raise ValueError(f"Could not launch Firefox: {exc}") from exc
 
-        self._emit_log("jukebox", f"Opened YouTube Music in Firefox: {target_url}", "info")
-        return {"ok": True, "browser": "firefox", "url": target_url}
+        if one_and_done_queue_id:
+            with self._lock:
+                self._ff_handoff = {
+                    "queue_id": one_and_done_queue_id,
+                    "video_id": vid or "",
+                    "title": track_title,
+                    "artist": track_artist,
+                    "duration_sec": float(duration_sec or 0.0),
+                    "launched_at": time.time(),
+                    "playing_since": 0.0,
+                    "locked_title": "",
+                    "locked_length": 0.0,
+                    "last_pos": 0.0,
+                    "baseline_windows": baseline_windows,
+                }
+            self._emit_log(
+                "jukebox",
+                f"One-and-done Firefox handoff started for '{track_title or vid}' — will reclaim control when track ends.",
+                "info",
+            )
+        else:
+            self._emit_log("jukebox", f"Opened YouTube Music in Firefox: {target_url}", "info")
+        return {"ok": True, "browser": "firefox", "url": target_url, "one_and_done": bool(one_and_done_queue_id)}
 
     # Player helpers
     def _kill_proc(self) -> None:
@@ -1608,6 +1977,7 @@ class JukeboxManager:
 
     def _start_item(self, item: QueueItem) -> None:
         self._kill_proc()
+        self._reclaim_firefox_handoff("starting next track")
         path = str(item.track.get("path", ""))
         with self._lock:
             self._paused = False
@@ -1653,8 +2023,11 @@ class JukeboxManager:
         with self._lock:
             proc, paused = self._proc, self._paused
             cur_path = str(self._now_playing.track.get("path", "")) if self._now_playing else ""
+            has_ff_handoff = self._ff_handoff is not None
         if cur_path.startswith("youtube://") and not self.demo:
-            # Official YouTube IFrame player on the host browser drives playback & calls mark_youtube_ended()
+            if has_ff_handoff:
+                self._poll_firefox_handoff()
+            # Otherwise official YouTube IFrame player on the host browser drives playback & calls mark_youtube_ended()
             return
         if proc is not None:
             if proc.poll() is not None:
@@ -1725,6 +2098,7 @@ class JukeboxManager:
                     "duration_sec": dur,
                     "volume": s["volume"],
                     "routed_through_eq": bool(self._use_eq_sink_fn and self._use_eq_sink_fn()),
+                    "firefox_handoff": bool(self._ff_handoff is not None),
                 },
                 "now_playing": cur.to_dict() if cur else None,
                 "songs_per_turn": s["songs_per_turn"],

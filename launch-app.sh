@@ -35,7 +35,7 @@ fi
 
 # Prefer Firefox so Jukebox & YouTube Music share your signed-in Firefox session
 if command -v firefox >/dev/null 2>&1; then
-  exec firefox --new-tab "${URL}/jukebox" >/dev/null 2>&1 &
+  exec firefox --new-tab "${URL}/jukebox" "${URL}" >/dev/null 2>&1 &
   exit 0
 fi
 

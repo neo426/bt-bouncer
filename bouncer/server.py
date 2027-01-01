@@ -496,7 +496,13 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": False, "error": "No matching active YouTube track"}, HTTPStatus.BAD_REQUEST)
                     return
                 try:
-                    res = app.jukebox.open_youtube_in_firefox(url=str(tr.get("youtube_url") or tr.get("youtube_id")))
+                    res = app.jukebox.open_youtube_in_firefox(
+                        url=str(tr.get("youtube_url") or tr.get("youtube_id")),
+                        one_and_done_queue_id=str(np.get("queue_id") or ""),
+                        track_title=str(tr.get("title") or ""),
+                        track_artist=str(tr.get("artist") or ""),
+                        duration_sec=float(tr.get("duration_sec") or 0.0),
+                    )
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
@@ -818,8 +824,20 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
             if path == "/api/jukebox/host/open-firefox":
                 url = str(body.get("url", "")).strip()
                 query = str(body.get("query", "")).strip()
+                st = app.jukebox.state(kiosk_url=app.kiosk_url())
+                np = st.get("now_playing") or {}
+                tr = np.get("track") or {}
+                active_vid = str(tr.get("youtube_id") or "")
+                is_active_yt = bool(active_vid and url and active_vid in url)
                 try:
-                    res = app.jukebox.open_youtube_in_firefox(url=url, query=query)
+                    res = app.jukebox.open_youtube_in_firefox(
+                        url=url,
+                        query=query,
+                        one_and_done_queue_id=str(np.get("queue_id") or "") if is_active_yt else "",
+                        track_title=str(tr.get("title") or "") if is_active_yt else "",
+                        track_artist=str(tr.get("artist") or "") if is_active_yt else "",
+                        duration_sec=float(tr.get("duration_sec") or 0.0) if is_active_yt else 0.0,
+                    )
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
