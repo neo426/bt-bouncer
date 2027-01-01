@@ -762,11 +762,13 @@
 
   function renderAlbums() {
     if (!els.albumChips) return;
-    const showAlbums = Boolean(state.selectedArtist || state.query.trim()) && state.albums.length > 1;
+    const showAlbums = state.albums.length > 0;
     els.albumChips.hidden = !showAlbums;
+    const lbl = document.getElementById("album-chips-label");
+    if (lbl) lbl.hidden = !showAlbums;
     if (!showAlbums) return;
     const chips = [`<button type="button" class="chip ${!state.selectedAlbum ? "active" : ""}" data-album="">All Albums (${state.albums.length})</button>`];
-    for (const al of state.albums.slice(0, 60)) {
+    for (const al of state.albums.slice(0, 80)) {
       chips.push(`<button type="button" class="chip ${state.selectedAlbum === al.album ? "active" : ""}" data-album="${esc(al.album)}">${esc(al.album)} (${al.count})</button>`);
     }
     els.albumChips.innerHTML = chips.join("");
@@ -920,6 +922,7 @@
   }
   els.searchInput.addEventListener("input", () => {
     state.query = els.searchInput.value;
+    if (state.query.trim()) state.selectedArtist = "";
     state.selectedAlbum = "";
     state.limit = 250;
     els.clearSearchBtn.hidden = !state.query;
@@ -929,6 +932,7 @@
   });
   els.clearSearchBtn.addEventListener("click", () => {
     state.query = "";
+    state.selectedArtist = "";
     state.selectedAlbum = "";
     state.limit = 250;
     state.ytTracks = [];

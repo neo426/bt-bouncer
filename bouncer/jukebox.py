@@ -496,8 +496,8 @@ def _parse_flac_metadata(path: Path) -> dict[str, Any]:
                                 pos += clen
                                 if "=" in comment:
                                     k, v = comment.split("=", 1)
-                                    kl = k.strip().lower()
-                                    if kl in ("title", "artist", "album", "genre") and v.strip():
+                                    kl = k.strip().lower().replace("_", "").replace(" ", "")
+                                    if kl in ("title", "artist", "album", "genre", "albumartist") and v.strip():
                                         meta.setdefault(kl, v.strip())
                 elif block_type == 6 and length <= 10 * 1024 * 1024:
                     meta["has_art"] = True
@@ -506,6 +506,141 @@ def _parse_flac_metadata(path: Path) -> dict[str, Any]:
                     f.seek(length, os.SEEK_CUR)
                 if is_last:
                     break
+    except OSError:
+        pass
+    return meta
+
+
+def _parse_m4a_metadata(path: Path) -> dict[str, Any]:
+    """Pure-Python MP4/M4A atom parser for title, artist, albumartist, album, genre, duration, art."""
+    meta: dict[str, Any] = {}
+    atom_map = {
+        b"\xa9nam": "title",
+        b"\xa9ART": "artist",
+        b"aART": "albumartist",
+        b"\xa9alb": "album",
+        b"\xa9gen": "genre",
+    }
+
+    def _walk_atoms(buf: bytes, start: int, end: int, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        pos = start
+        while pos + 8 <= end:
+            size = int.from_bytes(buf[pos : pos + 4], "big")
+            atype = buf[pos + 4 : pos + 8]
+            hdr = 8
+            if size == 1 and pos + 16 <= end:
+                size = int.from_bytes(buf[pos + 8 : pos + 16], "big")
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                break
+            body_start = pos + hdr
+            body_end = pos + size
+
+            if atype in (b"moov", b"udta", b"ilst"):
+                _walk_atoms(buf, body_start, body_end, depth + 1)
+            elif atype == b"meta" and body_start + 4 <= body_end:
+                _walk_atoms(buf, body_start + 4, body_end, depth + 1)
+            elif atype == b"mvhd" and body_start + 20 <= body_end:
+                ver = buf[body_start]
+                if ver == 0 and body_start + 20 <= body_end:
+                    timescale = int.from_bytes(buf[body_start + 12 : body_start + 16], "big")
+                    dur_units = int.from_bytes(buf[body_start + 16 : body_start + 20], "big")
+                    if timescale > 0 and dur_units > 0:
+                        meta["duration_sec"] = round(dur_units / float(timescale), 2)
+                elif ver == 1 and body_start + 32 <= body_end:
+                    timescale = int.from_bytes(buf[body_start + 20 : body_start + 24], "big")
+                    dur_units = int.from_bytes(buf[body_start + 24 : body_start + 32], "big")
+                    if timescale > 0 and dur_units > 0:
+                        meta["duration_sec"] = round(dur_units / float(timescale), 2)
+            elif atype == b"covr":
+                meta["has_art"] = True
+            elif atype in atom_map:
+                # Find 'data' sub-atom inside ilst entry
+                sub = body_start
+                while sub + 8 <= body_end:
+                    ssize = int.from_bytes(buf[sub : sub + 4], "big")
+                    stype = buf[sub + 4 : sub + 8]
+                    if ssize < 8 or sub + ssize > body_end:
+                        break
+                    if stype == b"data" and ssize > 16:
+                        txt = buf[sub + 16 : sub + ssize].decode("utf-8", errors="ignore").replace("\x00", "").strip()
+                        if txt:
+                            meta.setdefault(atom_map[atype], txt)
+                        break
+                    sub += ssize
+            pos += size
+
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as f:
+            # Scan top-level boxes directly so we only read the 'moov' atom (even if at end of file)
+            pos = 0
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                hdr = f.read(16)
+                if len(hdr) < 8:
+                    break
+                size = int.from_bytes(hdr[0:4], "big")
+                atype = hdr[4:8]
+                hlen = 8
+                if size == 1 and len(hdr) >= 16:
+                    size = int.from_bytes(hdr[8:16], "big")
+                    hlen = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < hlen:
+                    break
+                if atype == b"moov" and size <= 8 * 1024 * 1024:
+                    f.seek(pos + hlen)
+                    moov_bytes = f.read(size - hlen)
+                    _walk_atoms(moov_bytes, 0, len(moov_bytes), 0)
+                    break
+                pos += size
+    except OSError:
+        pass
+    return meta
+
+
+def _parse_ogg_opus_metadata(path: Path) -> dict[str, Any]:
+    """Pure-Python OGG Vorbis / Opus header comment parser."""
+    meta: dict[str, Any] = {}
+    try:
+        with path.open("rb") as f:
+            raw = f.read(96 * 1024)
+        idx = raw.find(b"OpusTags")
+        offset = 8 if idx != -1 else 0
+        if idx == -1:
+            idx = raw.find(b"\x03vorbis")
+            offset = 7 if idx != -1 else 0
+        if idx == -1:
+            return meta
+        pos = idx + offset
+        if pos + 4 > len(raw):
+            return meta
+        vlen = struct.unpack("<I", raw[pos : pos + 4])[0]
+        pos += 4 + vlen
+        if pos + 4 > len(raw):
+            return meta
+        count = struct.unpack("<I", raw[pos : pos + 4])[0]
+        pos += 4
+        for _ in range(min(count, 256)):
+            if pos + 4 > len(raw):
+                break
+            clen = struct.unpack("<I", raw[pos : pos + 4])[0]
+            pos += 4
+            if clen <= 0 or clen > 65536 or pos + clen > len(raw):
+                break
+            comment = raw[pos : pos + clen].decode("utf-8", errors="ignore")
+            pos += clen
+            if "=" in comment:
+                k, v = comment.split("=", 1)
+                kl = k.strip().lower().replace("_", "").replace(" ", "")
+                if kl in ("title", "artist", "album", "genre", "albumartist") and v.strip():
+                    meta.setdefault(kl, v.strip())
     except OSError:
         pass
     return meta
@@ -559,7 +694,7 @@ def _parse_id3v2_metadata(path: Path) -> dict[str, Any]:
             )
             raw = f.read(min(tag_size, 512 * 1024))
         pos = 0
-        frame_map = {"TIT2": "title", "TPE1": "artist", "TALB": "album", "TCON": "genre"}
+        frame_map = {"TIT2": "title", "TPE1": "artist", "TPE2": "albumartist", "TALB": "album", "TCON": "genre"}
         while pos + 10 <= len(raw):
             fid = raw[pos : pos + 4].decode("ascii", errors="ignore")
             if not fid or fid[0] == "\x00":
@@ -600,10 +735,10 @@ def _probe_with_ffprobe(path: Path) -> dict[str, Any]:
             return {}
         data = json.loads(proc.stdout)
         fmt_info = data.get("format") or {}
-        tags = {str(k).lower(): str(v).strip() for k, v in (fmt_info.get("tags") or {}).items() if v}
+        tags = {str(k).lower().replace("_", "").replace(" ", ""): str(v).strip() for k, v in (fmt_info.get("tags") or {}).items() if v}
         audio_stream = next((s for s in data.get("streams") or [] if s.get("codec_type") == "audio"), {})
         out: dict[str, Any] = {}
-        for k in ("title", "artist", "album", "genre"):
+        for k in ("title", "artist", "albumartist", "album", "genre"):
             if tags.get(k):
                 out[k] = tags[k]
         if fmt_info.get("duration"):
@@ -625,6 +760,10 @@ def inspect_track_file(path: Path, fast: bool = False) -> Track:
     meta: dict[str, Any] = {}
     if ext == ".flac":
         meta.update(_parse_flac_metadata(path))
+    elif ext in (".m4a", ".m4b", ".mp4", ".alac"):
+        meta.update(_parse_m4a_metadata(path))
+    elif ext in (".opus", ".ogg", ".oga"):
+        meta.update(_parse_ogg_opus_metadata(path))
     elif ext == ".wav":
         try:
             with wave.open(str(path), "rb") as wf:
@@ -641,6 +780,18 @@ def inspect_track_file(path: Path, fast: bool = False) -> Track:
         for k, v in _probe_with_ffprobe(path).items():
             meta.setdefault(k, v)
 
+    # Prefer ALBUMARTIST when present and not a generic compilation label so feature-heavy albums
+    # (e.g. The Notorious B.I.G. - Duets, 2Pac - All Eyez On Me) stay grouped under ONE real artist!
+    raw_artist = str(meta.get("artist") or "").strip()
+    raw_albumartist = str(meta.get("albumartist") or "").strip()
+    generic_comp = {"various artists", "various", "va", "soundtrack", "compilation", "unknown artist", "unknown"}
+    if raw_albumartist and raw_albumartist.lower() not in generic_comp:
+        chosen_artist = raw_albumartist
+    elif raw_artist:
+        chosen_artist = raw_artist
+    else:
+        chosen_artist = fallback_artist
+
     sr = int(meta.get("sample_rate") or 44100)
     bit_depth = int(meta.get("bit_depth") or (16 if ext in LOSSLESS_EXTENSIONS else 0))
     is_lossless = ext in LOSSLESS_EXTENSIONS
@@ -649,7 +800,7 @@ def inspect_track_file(path: Path, fast: bool = False) -> Track:
         track_id=tid,
         path=str(path.resolve()),
         title=str(meta.get("title") or fallback_title),
-        artist=str(meta.get("artist") or fallback_artist),
+        artist=chosen_artist,
         album=str(meta.get("album") or fallback_album),
         genre=str(meta.get("genre") or ""),
         duration_sec=float(meta.get("duration_sec") or 0.0),
@@ -1042,9 +1193,39 @@ class JukeboxManager:
         def _compact_search(text: str) -> str:
             return re.sub(r"[^a-z0-9]+", "", text.lower())
 
+        artist_aliases: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+            (("biggie", "biggie smalls", "big poppa"), ("notorious b i g", "notorious big", "notoriousbig")),
+            (("tupac", "tupac shakur", "makaveli"), ("2pac",)),
+            (("2pac",), ("tupac",)),
+            (("snoop", "snoop doggy dogg"), ("snoop dogg",)),
+            (("diddy", "p diddy", "sean combs"), ("puff daddy", "p diddy", "diddy")),
+            (("jay z", "jayz", "hov"), ("jay z", "jayz")),
+            (("dre",), ("dr dre",)),
+            (("wu tang", "wutang"), ("wu tang clan", "wu tang")),
+            (("nwa",), ("n w a", "nwa")),
+            (("acdc",), ("ac dc", "acdc")),
+            (("eazy e", "eazye"), ("eazy e",)),
+            (("outkast", "out cast"), ("outkast",)),
+        ]
+
         q_norm = _norm_search(query)
         q_tokens = [tok for tok in q_norm.split() if tok]
         q_compact = _compact_search(query)
+
+        # Build alternate normalized query forms for common artist nicknames (e.g. "Biggie" -> "notorious b i g")
+        alt_query_variants: list[tuple[list[str], str]] = []
+        if q_norm:
+            for triggers, targets in artist_aliases:
+                for trig in triggers:
+                    if re.search(rf"(?:^|\s){re.escape(trig)}(?:\s|$)", q_norm):
+                        for tgt in targets:
+                            replaced = re.sub(rf"(?:^|\s){re.escape(trig)}(?:\s|$)", f" {tgt} ", q_norm).strip()
+                            replaced = re.sub(r"\s+", " ", replaced)
+                            toks = [x for x in replaced.split() if x]
+                            comp = _compact_search(replaced)
+                            if toks and (toks, comp) not in alt_query_variants:
+                                alt_query_variants.append((toks, comp))
+
         artist_l = artist.strip().lower()
         album_l = album.strip().lower()
         wants_live = any(tok in ("live", "unplugged", "concert", "bootleg") for tok in q_tokens)
@@ -1091,6 +1272,11 @@ class JukeboxManager:
                 matched = all(tok in hay_norm for tok in q_tokens) or (
                     len(q_compact) >= 3 and q_compact in hay_compact
                 )
+                if not matched and alt_query_variants:
+                    for alt_toks, alt_comp in alt_query_variants:
+                        if all(tok in hay_norm for tok in alt_toks) or (len(alt_comp) >= 3 and alt_comp in hay_compact):
+                            matched = True
+                            break
                 if not matched:
                     continue
             album_label = t.album or "Single / Loose"
@@ -1130,10 +1316,13 @@ class JukeboxManager:
             {"artist": a, "count": c}
             for a, c in sorted(artist_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
         ]
-        albums = [
-            {"album": al, "count": c}
-            for al, c in sorted(album_counts.items(), key=lambda kv: (kv[0].lower(), -kv[1]))
-        ]
+        # Rank real multi-track albums first; hide 1-track loose singles in unfiltered browse view
+        raw_albums = sorted(album_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        if not artist_l and not q_tokens:
+            multi = [kv for kv in raw_albums if kv[1] >= 2 and kv[0].lower() not in ("single", "single / loose", "unknown album")]
+            if multi:
+                raw_albums = multi
+        albums = [{"album": al, "count": c} for al, c in raw_albums]
         result_rows = scored if limit <= 0 else scored[:limit]
         return {
             "tracks": [row[5].to_dict() for row in result_rows],
