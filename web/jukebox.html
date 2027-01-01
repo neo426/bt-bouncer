@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f1115" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>Latveria TouchTunes Jukebox — Guest Kiosk</title>
-  <link rel="stylesheet" href="/jukebox.css" />
+  <link rel="stylesheet" href="/jukebox.css?v=2" />
 </head>
 <body>
   <div class="app-shell">
@@ -21,6 +21,8 @@
 
       <div class="topbar-actions">
         <span id="turn-rule-pill" class="pill copper-pill">2 songs / turn</span>
+        <button id="lyrics-toggle-btn" type="button" class="btn btn-secondary btn-xs">🎤 Lyrics: OFF</button>
+        <button id="tv-karaoke-open-btn" type="button" class="btn btn-primary btn-xs" hidden>⛶ TV Karaoke</button>
         <button id="host-unlock-btn" type="button" class="btn btn-secondary btn-xs">🔒 Host Controls</button>
         <button id="kiosk-rescan-btn" type="button" class="btn btn-subtle btn-xs" hidden>↻ Rescan Music</button>
         <a href="/" class="btn btn-subtle btn-xs">Host Console</a>
@@ -72,6 +74,25 @@
           <p class="muted">No Bluetooth swap needed — request songs straight from your phone.</p>
           <div id="kiosk-url-text" class="mono url-chip">http://127.0.0.1:8765/jukebox</div>
         </div>
+      </div>
+    </section>
+
+    <section id="lyrics-panel" class="panel lyrics-panel" hidden>
+      <div class="lyrics-header">
+        <div class="lyrics-title-wrap">
+          <span class="pill copper-pill">🎤 KARAOKE LYRICS</span>
+          <span id="lyrics-source-pill" class="pill mono">READY</span>
+        </div>
+        <div class="lyrics-controls">
+          <button id="lyrics-nudge-back" type="button" class="btn btn-subtle btn-xs" title="Lyrics earlier (-0.5s)">-0.5s</button>
+          <span id="lyrics-offset-label" class="pill mono">0.0s</span>
+          <button id="lyrics-nudge-fwd" type="button" class="btn btn-subtle btn-xs" title="Lyrics later (+0.5s)">+0.5s</button>
+          <button id="lyrics-retry-btn" type="button" class="btn btn-subtle btn-xs" title="Re-fetch lyrics">↻</button>
+          <button id="lyrics-fullscreen-btn" type="button" class="btn btn-primary btn-xs">⛶ Big Screen TV Mode</button>
+        </div>
+      </div>
+      <div id="lyrics-stage" class="lyrics-stage">
+        <div class="lyrics-empty muted">Queue a song to see live synced karaoke lyrics.</div>
       </div>
     </section>
 
@@ -145,8 +166,57 @@
     </main>
   </div>
 
+  <div id="tv-lyrics-overlay" class="tv-lyrics-overlay" hidden>
+    <header class="tv-header">
+      <div class="tv-now-meta">
+        <div class="tv-art">
+          <div id="tv-art-fallback" class="np-vinyl">DB</div>
+          <img id="tv-art-img" alt="" hidden />
+        </div>
+        <div class="tv-track-text">
+          <div class="tv-badges">
+            <span class="pill copper-pill">🎤 LIVE KARAOKE</span>
+            <span id="tv-turn-pill" class="pill">Up Next</span>
+            <span id="tv-source-pill" class="pill mono">SYNCED</span>
+          </div>
+          <h2 id="tv-title" class="tv-title">Queue a song to start</h2>
+          <p id="tv-artist" class="tv-artist">—</p>
+        </div>
+      </div>
+      <div class="tv-header-right">
+        <div id="tv-upnext-pill" class="tv-upnext">Up Next: Queue empty</div>
+        <div class="tv-qr-chip">
+          <div id="tv-qr-box" class="tv-qr-box" aria-label="Scan to queue"></div>
+          <div class="tv-qr-label">Scan to Queue</div>
+        </div>
+      </div>
+    </header>
+
+    <div id="tv-lyrics-stage" class="tv-lyrics-stage">
+      <div class="lyrics-empty muted">Queue a song to see live synced karaoke lyrics.</div>
+    </div>
+
+    <footer class="tv-footer">
+      <div class="tv-progress-wrap">
+        <div class="progress-track">
+          <div id="tv-progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="progress-times mono">
+          <span id="tv-elapsed">0:00</span>
+          <span id="tv-duration">0:00</span>
+        </div>
+      </div>
+      <div class="tv-footer-actions">
+        <button id="tv-nudge-back" type="button" class="btn btn-secondary btn-xs">-0.5s</button>
+        <span id="tv-offset-label" class="pill mono">0.0s</span>
+        <button id="tv-nudge-fwd" type="button" class="btn btn-secondary btn-xs">+0.5s</button>
+        <button id="tv-exit-btn" type="button" class="btn btn-primary btn-xs">✕ Exit TV Mode</button>
+      </div>
+    </footer>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/qrcode.js"></script>
-  <script src="/jukebox-kiosk.js?v=6"></script>
+  <script src="/jukebox-kiosk.js?v=7"></script>
 </body>
 </html>

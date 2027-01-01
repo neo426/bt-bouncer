@@ -47,12 +47,25 @@
     ytSearching: false,
     ytLastQuery: "",
     ytSearchTimer: null,
+    lyricsEnabled: localStorage.getItem("doombox_lyrics_on") === "1",
+    tvMode: false,
+    lyricsQueueId: "",
+    lyricsLoading: false,
+    lyricsData: null,
+    lyricsOffsetSec: 0,
+    lyricsActiveIdx: -1,
+    clockBaseElapsed: 0,
+    clockSyncedAt: 0,
+    clockPlaying: false,
+    clockDuration: 0,
   };
 
   const els = {
     title: document.getElementById("jukebox-title"),
     subtitle: document.getElementById("library-subtitle"),
     turnRulePill: document.getElementById("turn-rule-pill"),
+    lyricsToggleBtn: document.getElementById("lyrics-toggle-btn"),
+    tvKaraokeOpenBtn: document.getElementById("tv-karaoke-open-btn"),
     hostUnlockBtn: document.getElementById("host-unlock-btn"),
     rescanBtn: document.getElementById("kiosk-rescan-btn"),
     npHostControls: document.getElementById("np-host-controls"),
@@ -75,6 +88,31 @@
     npDuration: document.getElementById("np-duration"),
     qrContainer: document.getElementById("qr-container"),
     kioskUrlText: document.getElementById("kiosk-url-text"),
+    lyricsPanel: document.getElementById("lyrics-panel"),
+    lyricsSourcePill: document.getElementById("lyrics-source-pill"),
+    lyricsNudgeBack: document.getElementById("lyrics-nudge-back"),
+    lyricsOffsetLabel: document.getElementById("lyrics-offset-label"),
+    lyricsNudgeFwd: document.getElementById("lyrics-nudge-fwd"),
+    lyricsRetryBtn: document.getElementById("lyrics-retry-btn"),
+    lyricsFullscreenBtn: document.getElementById("lyrics-fullscreen-btn"),
+    lyricsStage: document.getElementById("lyrics-stage"),
+    tvOverlay: document.getElementById("tv-lyrics-overlay"),
+    tvArtFallback: document.getElementById("tv-art-fallback"),
+    tvArtImg: document.getElementById("tv-art-img"),
+    tvTurnPill: document.getElementById("tv-turn-pill"),
+    tvSourcePill: document.getElementById("tv-source-pill"),
+    tvTitle: document.getElementById("tv-title"),
+    tvArtist: document.getElementById("tv-artist"),
+    tvUpnextPill: document.getElementById("tv-upnext-pill"),
+    tvQrBox: document.getElementById("tv-qr-box"),
+    tvLyricsStage: document.getElementById("tv-lyrics-stage"),
+    tvProgressFill: document.getElementById("tv-progress-fill"),
+    tvElapsed: document.getElementById("tv-elapsed"),
+    tvDuration: document.getElementById("tv-duration"),
+    tvNudgeBack: document.getElementById("tv-nudge-back"),
+    tvOffsetLabel: document.getElementById("tv-offset-label"),
+    tvNudgeFwd: document.getElementById("tv-nudge-fwd"),
+    tvExitBtn: document.getElementById("tv-exit-btn"),
     guestNameInput: document.getElementById("guest-name-input"),
     searchInput: document.getElementById("search-input"),
     clearSearchBtn: document.getElementById("clear-search-btn"),
@@ -374,6 +412,170 @@
     renderCatalog();
   }
 
+  function lyricsSourceLabel(data) {
+    if (!data) return "LOADING…";
+    if (data.instrumental) return "INSTRUMENTAL";
+    const src = String(data.source || "none").toLowerCase();
+    const map = {
+      lrc_file: "LOCAL .LRC",
+      embedded: "EMBEDDED",
+      lrclib: "LRCLIB",
+      demo: "DEMO",
+      none: "NO LYRICS",
+    };
+    const tag = map[src] || src.toUpperCase();
+    return data.synced ? `SYNCED · ${tag}` : (data.plain ? `PLAIN · ${tag}` : tag);
+  }
+
+  function updateLyricsOffsetLabels() {
+    const sign = state.lyricsOffsetSec > 0 ? "+" : "";
+    const txt = `${sign}${state.lyricsOffsetSec.toFixed(1)}s`;
+    if (els.lyricsOffsetLabel) els.lyricsOffsetLabel.textContent = txt;
+    if (els.tvOffsetLabel) els.tvOffsetLabel.textContent = txt;
+  }
+
+  function updateLyricsToggleUI() {
+    if (els.lyricsToggleBtn) {
+      els.lyricsToggleBtn.textContent = state.lyricsEnabled ? "🎤 Lyrics: ON" : "🎤 Lyrics: OFF";
+      els.lyricsToggleBtn.className = state.lyricsEnabled ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
+    }
+    if (els.tvKaraokeOpenBtn) {
+      els.tvKaraokeOpenBtn.hidden = !state.lyricsEnabled;
+    }
+    if (els.lyricsPanel) {
+      els.lyricsPanel.hidden = !state.lyricsEnabled;
+    }
+    if (!state.lyricsEnabled && state.tvMode) {
+      setTvMode(false);
+    }
+  }
+
+  function setTvMode(on) {
+    state.tvMode = Boolean(on && state.lyricsEnabled);
+    if (els.tvOverlay) els.tvOverlay.hidden = !state.tvMode;
+    document.body.style.overflow = state.tvMode ? "hidden" : "";
+    if (state.tvMode) {
+      state.lyricsActiveIdx = -1;
+      tickKaraokeSync(true);
+    }
+  }
+
+  function renderLyricsContainers() {
+    const stages = [els.lyricsStage, els.tvLyricsStage].filter(Boolean);
+    const pillTxt = state.lyricsLoading ? "SEARCHING…" : lyricsSourceLabel(state.lyricsData);
+    if (els.lyricsSourcePill) els.lyricsSourcePill.textContent = pillTxt;
+    if (els.tvSourcePill) els.tvSourcePill.textContent = pillTxt;
+
+    let html = "";
+    if (!state.lyricsQueueId) {
+      html = `<div class="lyrics-empty muted">Queue a song to see live synced karaoke lyrics.</div>`;
+    } else if (state.lyricsLoading) {
+      html = `<div class="lyrics-empty muted">Fetching real-time synced lyrics…</div>`;
+    } else if (state.lyricsData?.instrumental) {
+      html = `<div class="lyrics-empty muted">🎵 Instrumental track — sit back and enjoy the sound.</div>`;
+    } else if (state.lyricsData?.synced && Array.isArray(state.lyricsData.lines) && state.lyricsData.lines.length) {
+      html = state.lyricsData.lines
+        .map((row, idx) => `<div class="lyric-line upcoming" data-lidx="${idx}">${esc(row.text)}</div>`)
+        .join("");
+    } else if (state.lyricsData?.plain) {
+      html = `<div class="lyrics-plain">${esc(state.lyricsData.plain)}</div>`;
+    } else {
+      html = `<div class="lyrics-empty muted">No synced lyrics found for this track yet — try ↻ Retry or enjoy the music.</div>`;
+    }
+
+    for (const st of stages) {
+      st.innerHTML = html;
+      st.scrollTop = 0;
+    }
+    state.lyricsActiveIdx = -1;
+    tickKaraokeSync(true);
+  }
+
+  async function fetchLyricsForCurrent(forceRefresh = false) {
+    if (!state.lyricsEnabled || !state.lyricsQueueId) return;
+    const reqQid = state.lyricsQueueId;
+    state.lyricsLoading = true;
+    renderLyricsContainers();
+    try {
+      const res = await api(`/api/jukebox/lyrics${forceRefresh ? "?refresh=1" : ""}`);
+      if (state.lyricsQueueId !== reqQid) return;
+      state.lyricsData = res;
+    } catch (_) {
+      if (state.lyricsQueueId !== reqQid) return;
+      state.lyricsData = { source: "none", synced: false, lines: [], plain: "" };
+    } finally {
+      if (state.lyricsQueueId === reqQid) {
+        state.lyricsLoading = false;
+        renderLyricsContainers();
+      }
+    }
+  }
+
+  function getLiveElapsedSec() {
+    // Prefer exact player clock for inline YouTube IFrame playback
+    if (state.ytPlayer && typeof state.ytPlayer.getCurrentTime === "function" && state.activeYtVideoId) {
+      try {
+        const ytT = Number(state.ytPlayer.getCurrentTime());
+        if (Number.isFinite(ytT) && ytT > 0) return ytT;
+      } catch (_) {}
+    }
+    let sec = state.clockBaseElapsed;
+    if (state.clockPlaying && state.clockSyncedAt > 0) {
+      sec += Math.max(0, (performance.now() - state.clockSyncedAt) / 1000);
+    }
+    if (state.clockDuration > 0) sec = Math.min(state.clockDuration, sec);
+    return Math.max(0, sec);
+  }
+
+  function tickKaraokeSync(forceScroll = false) {
+    const liveSec = getLiveElapsedSec();
+    const dur = state.clockDuration || 0;
+    const pct = dur > 0 ? Math.min(100, (liveSec / dur) * 100).toFixed(1) : "0";
+    if (state.clockPlaying && state.data?.now_playing) {
+      if (els.npProgressFill) els.npProgressFill.style.width = `${pct}%`;
+      if (els.npElapsed) els.npElapsed.textContent = fmtTime(liveSec);
+    }
+    if (state.tvMode) {
+      if (els.tvProgressFill) els.tvProgressFill.style.width = `${pct}%`;
+      if (els.tvElapsed) els.tvElapsed.textContent = fmtTime(liveSec);
+      if (els.tvDuration) els.tvDuration.textContent = fmtTime(dur);
+    }
+
+    if (!state.lyricsEnabled || !state.lyricsData?.synced || !state.lyricsData.lines?.length) return;
+    const lines = state.lyricsData.lines;
+    const targetSec = liveSec + state.lyricsOffsetSec + 0.15;
+    let activeIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (targetSec >= Number(lines[i].time || 0)) {
+        activeIdx = i;
+        break;
+      }
+    }
+    if (activeIdx === state.lyricsActiveIdx && !forceScroll) return;
+    state.lyricsActiveIdx = activeIdx;
+
+    const stages = [els.lyricsStage, els.tvLyricsStage].filter(Boolean);
+    for (const st of stages) {
+      const nodes = st.querySelectorAll(".lyric-line");
+      let activeNode = null;
+      nodes.forEach((node, idx) => {
+        node.classList.remove("past", "active", "upcoming");
+        if (idx < activeIdx) {
+          node.classList.add("past");
+        } else if (idx === activeIdx) {
+          node.classList.add("active");
+          activeNode = node;
+        } else {
+          node.classList.add("upcoming");
+        }
+      });
+      if (activeNode) {
+        const targetTop = activeNode.offsetTop - st.clientHeight / 2 + activeNode.clientHeight / 2;
+        st.scrollTo({ top: Math.max(0, targetTop), behavior: forceScroll ? "auto" : "smooth" });
+      }
+    }
+  }
+
   function renderState(jb) {
     const prevTotal = state.data?.library?.total_tracks;
     state.data = jb;
@@ -391,7 +593,9 @@
       state.lastQrUrl = jb.kiosk_url;
       els.kioskUrlText.textContent = jb.kiosk_url;
       if (typeof window.renderDoomBoxQR === "function") {
-        els.qrContainer.innerHTML = window.renderDoomBoxQR(jb.kiosk_url);
+        const qrSvg = window.renderDoomBoxQR(jb.kiosk_url);
+        els.qrContainer.innerHTML = qrSvg;
+        if (els.tvQrBox) els.tvQrBox.innerHTML = qrSvg;
       }
     }
 
@@ -404,18 +608,28 @@
       els.npStatusPill.className = `pill ${pl.paused ? "warn-pill" : "ok-pill"}`;
       els.npQualityPill.textContent = tr.quality_badge || "AUDIO";
       els.npQualityPill.hidden = false;
-      els.npTurnPill.textContent = np.priority
+      const turnText = np.priority
         ? `⚡ Host Priority (${np.requester})`
         : `${np.requester} · Turn ${np.turn_slot || 1}/${jb.songs_per_turn || 2}`;
+      els.npTurnPill.textContent = turnText;
       els.npTurnPill.hidden = false;
+      if (els.tvTitle) els.tvTitle.textContent = tr.title;
+      if (els.tvArtist) els.tvArtist.textContent = `${tr.artist} · ${tr.album}`;
+      if (els.tvTurnPill) els.tvTurnPill.textContent = turnText;
       if (tr.has_art) {
-        els.npArtImg.src = `/api/jukebox/art/${encodeURIComponent(tr.track_id)}`;
+        const artUrl = `/api/jukebox/art/${encodeURIComponent(tr.track_id)}`;
+        els.npArtImg.src = artUrl;
         els.npArtImg.hidden = false;
         els.npArtFallback.hidden = true;
+        if (els.tvArtImg) { els.tvArtImg.src = artUrl; els.tvArtImg.hidden = false; }
+        if (els.tvArtFallback) els.tvArtFallback.hidden = true;
       } else {
+        const mono = tr.youtube_id ? "YT" : (tr.artist || "DB").slice(0, 2).toUpperCase();
         els.npArtImg.hidden = true;
         els.npArtFallback.hidden = false;
-        els.npArtFallback.textContent = tr.youtube_id ? "YT" : (tr.artist || "DB").slice(0, 2).toUpperCase();
+        els.npArtFallback.textContent = mono;
+        if (els.tvArtImg) els.tvArtImg.hidden = true;
+        if (els.tvArtFallback) { els.tvArtFallback.hidden = false; els.tvArtFallback.textContent = mono; }
       }
     } else {
       els.npTitle.textContent = "Queue a song to start the jukebox";
@@ -427,8 +641,44 @@
       els.npArtImg.hidden = true;
       els.npArtFallback.hidden = false;
       els.npArtFallback.textContent = "DB";
+      if (els.tvTitle) els.tvTitle.textContent = "Queue a song to start";
+      if (els.tvArtist) els.tvArtist.textContent = "Scan the QR code to request a song";
+      if (els.tvTurnPill) els.tvTurnPill.textContent = "IDLE";
+      if (els.tvArtImg) els.tvArtImg.hidden = true;
+      if (els.tvArtFallback) { els.tvArtFallback.hidden = false; els.tvArtFallback.textContent = "DB"; }
     }
     syncYouTubePlayback(np, pl);
+
+    // Anchor smooth 10Hz karaoke clock
+    const dur = pl.duration_sec || 0;
+    const elapsed = pl.elapsed_sec || 0;
+    state.clockBaseElapsed = elapsed;
+    state.clockSyncedAt = performance.now();
+    state.clockPlaying = Boolean(np && pl.playing && !pl.paused);
+    state.clockDuration = dur;
+
+    const newQid = np?.queue_id || "";
+    if (newQid !== state.lyricsQueueId) {
+      state.lyricsQueueId = newQid;
+      state.lyricsData = null;
+      state.lyricsOffsetSec = 0;
+      state.lyricsActiveIdx = -1;
+      updateLyricsOffsetLabels();
+      if (state.lyricsEnabled) {
+        if (newQid) {
+          fetchLyricsForCurrent(false);
+        } else {
+          renderLyricsContainers();
+        }
+      }
+    }
+
+    if (els.tvUpnextPill) {
+      const nxtItem = (jb.queue || [])[0];
+      els.tvUpnextPill.textContent = nxtItem
+        ? `Up Next: ${nxtItem.track.title} — ${nxtItem.track.artist} (${nxtItem.requester})`
+        : "Up Next: Queue empty — scan QR to add!";
+    }
 
     if (els.hostUnlockBtn) {
       els.hostUnlockBtn.textContent = state.isHost ? "🔓 Host Mode (Lock)" : "🔒 Host Controls";
@@ -449,11 +699,12 @@
       els.pauseBtn.textContent = pl.paused ? "▶ Resume" : "❚❚ Pause";
     }
 
-    const dur = pl.duration_sec || 0;
-    const elapsed = pl.elapsed_sec || 0;
     els.npProgressFill.style.width = `${dur > 0 ? Math.min(100, (elapsed / dur) * 100).toFixed(1) : 0}%`;
     els.npElapsed.textContent = fmtTime(elapsed);
     els.npDuration.textContent = fmtTime(dur);
+    if (els.tvProgressFill) els.tvProgressFill.style.width = els.npProgressFill.style.width;
+    if (els.tvElapsed) els.tvElapsed.textContent = fmtTime(elapsed);
+    if (els.tvDuration) els.tvDuration.textContent = fmtTime(dur);
 
     const parts = jb.participants || [];
     els.participantsStrip.innerHTML = parts
@@ -875,6 +1126,47 @@
     }
   });
 
+  function nudgeLyrics(delta) {
+    state.lyricsOffsetSec = Math.round((state.lyricsOffsetSec + delta) * 10) / 10;
+    updateLyricsOffsetLabels();
+    tickKaraokeSync(false);
+  }
+  if (els.lyricsToggleBtn) {
+    els.lyricsToggleBtn.addEventListener("click", () => {
+      state.lyricsEnabled = !state.lyricsEnabled;
+      localStorage.setItem("doombox_lyrics_on", state.lyricsEnabled ? "1" : "0");
+      updateLyricsToggleUI();
+      if (state.lyricsEnabled) {
+        if (state.lyricsQueueId && !state.lyricsData) {
+          fetchLyricsForCurrent(false);
+        } else {
+          renderLyricsContainers();
+        }
+        showToast("Karaoke Lyrics ON");
+      } else {
+        showToast("Karaoke Lyrics OFF");
+      }
+    });
+  }
+  if (els.tvKaraokeOpenBtn) els.tvKaraokeOpenBtn.addEventListener("click", () => setTvMode(true));
+  if (els.lyricsFullscreenBtn) els.lyricsFullscreenBtn.addEventListener("click", () => setTvMode(true));
+  if (els.tvExitBtn) els.tvExitBtn.addEventListener("click", () => setTvMode(false));
+  if (els.lyricsNudgeBack) els.lyricsNudgeBack.addEventListener("click", () => nudgeLyrics(-0.5));
+  if (els.lyricsNudgeFwd) els.lyricsNudgeFwd.addEventListener("click", () => nudgeLyrics(0.5));
+  if (els.tvNudgeBack) els.tvNudgeBack.addEventListener("click", () => nudgeLyrics(-0.5));
+  if (els.tvNudgeFwd) els.tvNudgeFwd.addEventListener("click", () => nudgeLyrics(0.5));
+  if (els.lyricsRetryBtn) {
+    els.lyricsRetryBtn.addEventListener("click", () => {
+      if (state.lyricsQueueId) fetchLyricsForCurrent(true);
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.tvMode) setTvMode(false);
+  });
+
+  updateLyricsToggleUI();
+  updateLyricsOffsetLabels();
+
   if (state.audioHost) ensureYouTubeApiLoaded();
   api("/api/auth/status")
     .then((a) => { state.isHost = Boolean(a.authenticated); })
@@ -883,4 +1175,5 @@
       refreshState().then(refreshLibrary).catch((err) => showToast(err.message));
     });
   setInterval(() => { if (!document.hidden) refreshState().catch(() => {}); }, 2000);
+  setInterval(() => { if (!document.hidden) tickKaraokeSync(false); }, 100);
 })();

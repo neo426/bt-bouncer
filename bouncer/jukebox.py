@@ -36,6 +36,7 @@ import urllib.parse
 import urllib.request
 
 from .config import ConfigStore
+from .lyrics import LyricsResolver
 from .eq import EQ_SINK_NODE_NAME
 
 AUDIO_EXTENSIONS = {
@@ -745,6 +746,7 @@ class JukeboxManager:
 
         self._ensure_settings()
         self._init_db()
+        self._lyrics = LyricsResolver(self._db_path, demo=demo)
         if demo:
             for t in _demo_tracks():
                 self._tracks[t.track_id] = t
@@ -2069,6 +2071,37 @@ class JukeboxManager:
             "max_depth": self._max_depth,
             "last_scan_ts": self._last_scan_ts,
         }
+
+    def get_now_playing_lyrics(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Resolve synced or plain lyrics for the currently playing local or YouTube track."""
+        with self._lock:
+            cur = self._now_playing
+            if cur is None or not isinstance(cur.track, dict):
+                return {
+                    "ok": True,
+                    "queue_id": "",
+                    "track_id": "",
+                    "title": "",
+                    "artist": "",
+                    "source": "none",
+                    "synced": False,
+                    "instrumental": False,
+                    "lines": [],
+                    "plain": "",
+                }
+            qid = cur.queue_id
+            tr = dict(cur.track)
+        res = self._lyrics.resolve(
+            track_id=str(tr.get("track_id") or ""),
+            path=str(tr.get("path") or ""),
+            title=str(tr.get("title") or ""),
+            artist=str(tr.get("artist") or ""),
+            album=str(tr.get("album") or ""),
+            duration_sec=float(tr.get("duration_sec") or 0.0),
+            force_refresh=force_refresh,
+        )
+        res["queue_id"] = qid
+        return res
 
     def state(self, kiosk_url: str = "") -> dict[str, Any]:
         with self._lock:

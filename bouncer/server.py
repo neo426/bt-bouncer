@@ -302,6 +302,12 @@ def make_handler(app: BouncerApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({"ok": True, "query": q, "tracks": results})
                 return
 
+            if path == "/api/jukebox/lyrics":
+                refresh_raw = (qs.get("refresh") or ["0"])[0].strip().lower()
+                force_refresh = refresh_raw in ("1", "true", "yes", "on")
+                self._send_json(app.jukebox.get_now_playing_lyrics(force_refresh=force_refresh))
+                return
+
             if path.startswith("/api/jukebox/art/"):
                 tid = path.rsplit("/", 1)[-1]
                 art = app.jukebox.get_cover_art(tid)

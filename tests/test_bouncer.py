@@ -625,6 +625,40 @@ class TestBouncerHTTPAPI(unittest.TestCase):
         self.assertEqual(ff_res["browser"], "firefox")
         self.assertIn("music.youtube.com/search?q=Tool%20Pneuma", ff_res["url"])
 
+    def test_karaoke_lyrics_lrc_parser_and_endpoint(self) -> None:
+        from bouncer.lyrics import LyricsResolver, clean_track_meta, parse_lrc
+
+        # Multi-timestamp & millisecond LRC parsing
+        lines = parse_lrc("[00:05.50] First line\n[00:12.250][01:02.00] Chorus line\n")
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], {"time": 5.5, "text": "First line"})
+        self.assertEqual(lines[1], {"time": 12.25, "text": "Chorus line"})
+        self.assertEqual(lines[2], {"time": 62.0, "text": "Chorus line"})
+
+        # Noisy YouTube & local filename cleanup
+        t, a, al = clean_track_meta("01 - LL Cool J - I'm Bad (Official Audio) [HD]", "johnniewalker23", "YouTube Music Stream")
+        self.assertEqual(t, "I'm Bad")
+        self.assertEqual(a, "LL Cool J")
+        self.assertEqual(al, "")
+
+        # Sidecar .lrc file resolution
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mp3 = root / "01 - Track.mp3"
+            lrc = root / "01 - Track.lrc"
+            mp3.write_bytes(b"fake-audio")
+            lrc.write_text("[00:02.00] Local sidecar line\n[00:08.50] Second line\n", encoding="utf-8")
+            resolver = LyricsResolver(root / "lyrics.db", demo=False)
+            res = resolver.resolve(track_id="t1", path=str(mp3), title="Track", artist="Artist")
+            self.assertEqual(res["source"], "lrc_file")
+            self.assertTrue(res["synced"])
+            self.assertEqual(len(res["lines"]), 2)
+
+        # HTTP endpoint /api/jukebox/lyrics on running server
+        st, lyr = self._req("/api/jukebox/lyrics")
+        self.assertEqual(st, 200)
+        self.assertTrue(lyr["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
