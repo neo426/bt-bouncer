@@ -133,6 +133,12 @@ EDITION_TOKENS_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+COMPILATION_REGEX = re.compile(
+    r"\b(?:greatest\s+hits|best\s+of|the\s+very\s+best|essential|anthology|collection|"
+    r"hits|singles|compilation|various\s+artists|soundtrack|ost|mixtape|sampler)\b",
+    re.IGNORECASE,
+)
+
 # Fast popcount lookup table for 8-bit integers (exact Chromaprint bit similarity)
 POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 
@@ -864,23 +870,50 @@ def quality_rank_key(track: TrackInfo, entity_verdicts: dict[str, str]) -> tuple
       Tier 3: Container / Unverified Lossless (.flac / .wav / .alac / .aiff / .ape / .wv)
       Tier 2: Native Lossy (higher measured bitrate wins: 320 CBR > V0 > 256 > 128)
       Tier 1: Fake-Lossless (upscaled lossy inside lossless container — demoted below native lossy)
+    Tie-break on equal quality prefers verified lossless albums and original studio albums
+    over Greatest Hits / Best Of / compilations.
     """
     st = track.spectral_status
     in_promoted_album = 1 if entity_verdicts.get(track.album_entity_key) == "LOSSLESS_ALBUM" else 0
+    is_original_album = 0 if COMPILATION_REGEX.search(f"{track.album} | {track.album_folder_label}") else 1
 
     if st in ("VERIFIED_TRUE_LOSSLESS", "ALBUM_PROMOTED_LOSSLESS"):
         exact_verified = 1 if st == "VERIFIED_TRUE_LOSSLESS" else 0
-        return (4, track.bit_depth, track.sample_rate, in_promoted_album, exact_verified, track.size_bytes)
+        return (
+            4,
+            track.bit_depth,
+            track.sample_rate,
+            in_promoted_album,
+            is_original_album,
+            exact_verified,
+            track.size_bytes,
+        )
 
     if st == "UNVERIFIED_LOSSLESS":
-        return (3, track.bit_depth, track.sample_rate, in_promoted_album, 0, track.size_bytes)
+        return (
+            3,
+            track.bit_depth,
+            track.sample_rate,
+            in_promoted_album,
+            is_original_album,
+            0,
+            track.size_bytes,
+        )
 
     if st == "NATIVE_LOSSY":
         codec_bonus = 1 if track.codec in ("opus", "aac") else 0
-        return (2, round(track.bitrate_kbps, 1), codec_bonus, track.sample_rate, 0, track.size_bytes)
+        return (
+            2,
+            round(track.bitrate_kbps, 1),
+            codec_bonus,
+            track.sample_rate,
+            is_original_album,
+            0,
+            track.size_bytes,
+        )
 
     # FAKE_LOSSLESS or ERROR: strictly demoted below clean native high-bitrate lossy
-    return (1, 0, 0, 0, 0, track.size_bytes)
+    return (1, 0, 0, 0, is_original_album, 0, track.size_bytes)
 
 
 class UnionFind:
@@ -904,11 +937,17 @@ def deduplicate_tracks(
     entity_verdicts: dict[str, str],
     fp_threshold: float = 0.85,
     max_dur_diff: float = 10.0,
+    preserve_lossless_albums: bool = False,
 ) -> None:
     """Group true acoustic duplicates across the entire nested tree (same recording_type +
     matching Chromaprint >= fp_threshold) and select the single highest-ranked Keeper.
 
     Hard Guardrail: Live, Studio, Remaster, and Alt-Take buckets are NEVER cross-merged.
+    When preserve_lossless_albums=True, an equal-quality verified lossless track belonging
+    to a DIFFERENT complete verified lossless album (e.g. All Eyez On Me vs Greatest Hits)
+    is kept intact instead of punching a hole in the album, while redundant copies of the
+    same album, lower-resolution copies, lossy copies, and fake-lossless copies are still
+    deduplicated into /organized/duplicates/.
     """
     n = len(tracks)
     uf = UnionFind(n)
@@ -962,13 +1001,45 @@ def deduplicate_tracks(
             key=lambda i: (quality_rank_key(tracks[i], entity_verdicts), -i),
             reverse=True,
         )
-        keeper_idx = ranked[0]
-        tracks[keeper_idx].match_group = f"{gid} (KEEPER)"
-        tracks[keeper_idx].is_duplicate = False
+        keeper = tracks[ranked[0]]
+        keeper.match_group = f"{gid} (KEEPER)"
+        keeper.is_duplicate = False
+
+        keeper_is_verified_lossless = keeper.spectral_status in (
+            "VERIFIED_TRUE_LOSSLESS",
+            "ALBUM_PROMOTED_LOSSLESS",
+        )
+        seen_album_releases: set[tuple[str, str]] = {
+            (
+                norm_text(keeper.album_artist or keeper.artist),
+                norm_text(keeper.album or keeper.album_folder_label),
+            )
+        }
+        seen_entities: set[str] = {keeper.album_entity_key}
 
         for dup_idx in ranked[1:]:
-            tracks[dup_idx].match_group = f"{gid} (DUPLICATE)"
-            tracks[dup_idx].is_duplicate = True
+            cand = tracks[dup_idx]
+            cand_release = (
+                norm_text(cand.album_artist or cand.artist),
+                norm_text(cand.album or cand.album_folder_label),
+            )
+            can_preserve = (
+                preserve_lossless_albums
+                and keeper_is_verified_lossless
+                and entity_verdicts.get(cand.album_entity_key) == "LOSSLESS_ALBUM"
+                and cand.spectral_status in ("VERIFIED_TRUE_LOSSLESS", "ALBUM_PROMOTED_LOSSLESS")
+                and (cand.bit_depth, cand.sample_rate) == (keeper.bit_depth, keeper.sample_rate)
+                and cand.album_entity_key not in seen_entities
+                and cand_release not in seen_album_releases
+            )
+            if can_preserve:
+                cand.match_group = f"{gid} (PRESERVED_ALBUM)"
+                cand.is_duplicate = False
+                seen_entities.add(cand.album_entity_key)
+                seen_album_releases.add(cand_release)
+            else:
+                cand.match_group = f"{gid} (DUPLICATE)"
+                cand.is_duplicate = True
 
 
 # ---------------------------------------------------------------------------
@@ -1180,6 +1251,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Do not carry over cover art, logs, cues, or lyrics files when moving complete album folders",
     )
+    parser.add_argument(
+        "--preserve-lossless-albums",
+        action="store_true",
+        help=(
+            "Never pull an equal-quality verified lossless track out of a distinct complete "
+            "verified lossless album (e.g. keeps All Eyez On Me and Greatest Hits both intact, "
+            "while still deduplicating identical backup copies of the same album and all lower-quality copies)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     source_root = args.source.expanduser().resolve()
@@ -1218,12 +1298,16 @@ def main(argv: list[str] | None = None) -> int:
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         list(pool.map(lambda tr: compute_fingerprint(tr, bins["fpcalc"]), tracks))
 
-    print(f"==> Deduplicating across nested tree with Live/Studio guardrails (similarity >= {args.fp_threshold:.2f})...")
+    print(
+        f"==> Deduplicating across nested tree with Live/Studio guardrails "
+        f"(similarity >= {args.fp_threshold:.2f}, preserve_lossless_albums={args.preserve_lossless_albums})..."
+    )
     deduplicate_tracks(
         tracks,
         entity_verdicts,
         fp_threshold=args.fp_threshold,
         max_dur_diff=args.max_dur_diff,
+        preserve_lossless_albums=args.preserve_lossless_albums,
     )
 
     print("==> Planning non-destructive routing...")
@@ -1238,6 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
     n_lossless_albums = sum(
         1 for t in tracks if not t.is_duplicate and entity_verdicts.get(t.album_entity_key) == "LOSSLESS_ALBUM"
     )
+    n_preserved = sum(1 for t in tracks if "(PRESERVED_ALBUM)" in t.match_group)
     n_fake = sum(1 for t in tracks if t.spectral_status == "FAKE_LOSSLESS")
     n_dups = sum(1 for t in tracks if t.is_duplicate)
     n_live = sum(1 for t in tracks if t.recording_type == "live")
@@ -1248,6 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Total Audio Tracks Scanned    : {len(tracks)} (max depth: {max_depth})")
     print(f"  Live Recordings Protected     : {n_live}")
     print(f"  Fake-Lossless Detected        : {n_fake}")
+    if args.preserve_lossless_albums:
+        print(f"  Album Tracks Preserved Intact : {n_preserved}")
     print(f"  -> /organized/lossless_albums : {n_lossless_albums} track(s)")
     print(f"  -> /organized/lossy_or_mixed  : {n_lossy_mixed} track(s)")
     print(f"  -> /organized/duplicates      : {n_dups} track(s)")
